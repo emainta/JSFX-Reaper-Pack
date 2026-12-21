@@ -7,6 +7,13 @@ It works only on high frequencies and gives to the track an analog feel.
 
 ## Changelog
 
+### Version 1.3.0 (2026-12-21)
+* Replaced `Ceiling` with independent `HF Level (Post)` trim (`-24.0` to `+12.0 dB`, default `0.0 dB`) — limiter/clipper now normalizes directly against `Threshold`
+* Hidden stock REAPER sliders (kept automatable via leading `-`)
+* Switched to a minimal flat dark skin (`540×210`, single copper accent `#D97A4A`, clip red `#D94141`)
+* Inverted Gain Reduction meter to drain right-to-left (`-24` → `0 dB`) in both full and compact modes
+* Enlarged typography and horizontal faders with crisp thumb handle (horizontal drag on track, vertical drag on label/value, `Shift` fine-tune, wheel, double-click reset)
+
 ### Version 1.2.0 (2026-12-21)
 * Fixed double low-pass filter state update per sample in crossover split
 * Fixed `ceilingdb` typo so the `Ceiling` slider is properly applied to overshoot detection

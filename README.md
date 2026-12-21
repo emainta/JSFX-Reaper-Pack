@@ -9,6 +9,7 @@ My Pack of JSFX for Reaper.
 ## Changelog
 
 ### 2026-12-21 (`dev`)
+- **High Frequency Thickener v1.3.0**: replaced `Ceiling` with independent `HF Level (Post)` trim (`-24..+12 dB`), hid stock sliders, inverted GR meter right-to-left, and switched to minimal flat dark skin (`540×210`) with larger fonts and horizontal faders.
 - **High Frequency Thickener v1.2.0**: fixed crossover/GR/auto-release DSP bugs, redesigned HiDPI pure-JSFX GUI with GR + LF/HF/OUT meters, `CLIP` LED, clickable `LISTEN` toggle, interactive parameter cards, and compact strip mode.
 - **Cleanup**: removed duplicate `High Frequency Thickener/Addensante Analogico (GUI)`.
 - **Repository**: imported `JSFX-dev` files into the `dev` branch.
