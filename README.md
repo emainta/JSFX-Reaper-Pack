@@ -6,6 +6,13 @@ My Pack of JSFX for Reaper.
 - *High Frequency Thickener* : aka HFT, high frequency limiter which give an analog touch to the mix;
 - *Simple Volume Slider* : a simple volume slider can always be useful;
 
+## Generic To do list
+- [ ] Add image for every plugin
+- [ ] Add zip Downloader
+
+## MTS
+- [ ] Interface / delay
+
 
 ## Disclaimer!
 This is a JSFX and it is meant to be used in REAPER. JSFX are simple text files, which become full featured plug-ins when loaded into REAPER.
