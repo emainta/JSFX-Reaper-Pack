@@ -5,7 +5,18 @@
 This is a modified version of the Event Horizon Clipper/Limiter by Scott Stillwell.
 It works only on high frequencies and gives to the track an analog feel.
 
-## Release Notes
+## Changelog
+
+### Version 1.2.0 (2026-12-21)
+* Fixed double low-pass filter state update per sample in crossover split
+* Fixed `ceilingdb` typo so the `Ceiling` slider is properly applied to overshoot detection
+* Fixed inverted gain reduction sign (`exp(-overdb * db2log)`)
+* Protected auto-release and `log()` against zero/denormal values
+* Clamped crossover frequency to `[20 Hz, 0.49 * srate]` (using built-in `$pi`)
+* Redesigned HiDPI pure-JSFX GUI (`520×210`) with dB gain reduction meter, peak-hold, LF/HF/OUT energy meters (with threshold marker), `CLIP` LED, and clickable `LISTEN / HF SOLO` toggle
+* Added interactive parameter cards (vertical drag, `Shift` fine-tune, mouse wheel, double-click reset)
+* Added compact strip layout for small window heights (`gfx_h < 105`)
+* Removed duplicate `Addensante Analogico (GUI)` file
 
 ### Version 1.1.0
 * Added GUI

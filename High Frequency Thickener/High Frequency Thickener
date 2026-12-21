@@ -26,14 +26,20 @@
 //THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 desc:High Frequency Thickener
-desc:Addensatore Analogico - Limiter HF (v 1.1.0)
+desc:Addensatore Analogico - Limiter HF (v 1.2.0)
 
+// Release notes v 1.2.0
+// - Fixed double LP filter update, ceilingdb typo, inverted GR sign, auto-release div/0
+// - Redesigned HiDPI pure-JSFX GUI with GR meter, LF/HF/OUT meters, Clip LED, Listen toggle
+// - Interactive parameter cards (drag, Shift fine-tune, wheel, double-click reset)
+// - Compact strip mode when window height is small
+//
 // Release notes v 1.1.0
 // - New GUI
 // - Monitor option
 
-slider1:0.0<-60.0,0.0,0.1>Threshold
-slider2:-0.1<-40.0,0.0,0.1>Ceiling
+slider1:0.0<-60.0,0.0,0.1>Threshold (dB)
+slider2:-0.1<-40.0,0.0,0.1>Ceiling (dB)
 slider3:0<0,1200,1>Release (ms) (0=auto)
 slider4:8000<0,22000,1>Crossover (Hz)
 slider5:0<0,1,1{Off,On}>Listen
@@ -44,120 +50,618 @@ out_pin:output left
 out_pin:output right
 
 @init
-cDenorm=10^-30;
-pi = 3.1415926535;
-log2db = 8.6858896380650365530225783783321; // 20 / ln(10)
-db2log = 0.11512925464970228420089957273422; // ln(10) / 20
-attime=0.004;
-reltime=0.200;
-atcoef=exp(-1/(attime * srate));
-relcoef=exp(-1/(reltime * srate));
-gr_alpha=0;
-asd = exp(-(1/srate));
+ext_noinit = 1;
+gfx_ext_retina = 1;
+
+cDenorm = 10^-30;
+log2db  = 8.6858896380650365530225783783321; // 20 / ln(10)
+db2log  = 0.11512925464970228420089957273422; // ln(10) / 20
+attime  = 0.004;
+reltime = 0.200;
+atcoef  = exp(-1 / (attime * srate));
+relcoef = exp(-1 / (reltime * srate));
+
+rundb   = 0;
+overdb  = 0;
+maxover = 0;
+runmax  = 0;
+tmplLP  = 0;
+tmprLP  = 0;
+
+// Shared @sample -> @gfx peak accumulators
+ui_gr_peak   = 0;
+ui_lf_peak   = 0;
+ui_hf_peak   = 0;
+ui_out_peak  = 0;
+ui_clip_flag = 0;
+
+// Smoothed GUI display state
+disp_gr        = 0;
+disp_gr_hold   = 0;
+disp_gr_hold_t = 0;
+disp_lf        = -60;
+disp_hf        = -60;
+disp_out       = -60;
+disp_clip      = 0;
+
+// UI interaction state
+prev_t        = time_precise();
+last_cap      = 0;
+last_sc       = 0;
+drag_id       = 0;
+drag_start_y  = 0;
+drag_start_v  = 0;
+last_click_t  = 0;
+last_click_id = 0;
+
+function update_dsp() (
+  threshdb = slider1;
+  ceildb   = slider2;
+  thresh   = exp(threshdb * db2log);
+  ceiling  = exp(ceildb * db2log);
+  makeupdb = ceildb - threshdb;
+  makeup   = exp(makeupdb * db2log);
+
+  release = slider3 / 1000;
+  release == 0 ? (
+    reltime = max(overdb / 125, 0.001);
+  ) : (
+    reltime = max(release, 0.001);
+  );
+  relcoef = exp(-1 / (reltime * srate));
+
+  freqLP = max(20, min(slider4, srate * 0.49));
+  xLP    = exp(-2.0 * $pi * freqLP / srate);
+  a0LP   = 1.0 - xLP;
+  b1LP   = -xLP;
+
+  listen = slider5;
+  vol    = exp(threshdb * db2log);
+);
+
+function clamp(v, lo, hi) (
+  min(hi, max(lo, v));
+);
+
+function lin_to_db(x) (
+  x <= cDenorm ? -96 : max(-96, log(x) * log2db);
+);
+
+function freq_to_norm(f) (
+  log10(clamp(f, 20, 20000) / 20) / 3;
+);
+
+function norm_to_freq(n) (
+  20 * pow(10, clamp(n, 0, 1) * 3);
+);
+
+function set_hex(rgb, a) (
+  gfx_r = ((rgb >> 16) & 255) / 255;
+  gfx_g = ((rgb >> 8)  & 255) / 255;
+  gfx_b = ( rgb        & 255) / 255;
+  gfx_a = a;
+);
+
+function fill_rrect(x, y, w, h, r) local(rr) (
+  rr = min(r, min(w * 0.5, h * 0.5));
+  rr <= 1 ? (
+    gfx_rect(x, y, w, h);
+  ) : (
+    gfx_rect(x + rr, y, w - 2 * rr, h);
+    gfx_rect(x, y + rr, rr, h - 2 * rr);
+    gfx_rect(x + w - rr, y + rr, rr, h - 2 * rr);
+    gfx_circle(x + rr,     y + rr,     rr, 1, 1);
+    gfx_circle(x + w - rr, y + rr,     rr, 1, 1);
+    gfx_circle(x + rr,     y + h - rr, rr, 1, 1);
+    gfx_circle(x + w - rr, y + h - rr, rr, 1, 1);
+  );
+);
+
+function stroke_rrect(x, y, w, h, r) local(rr) (
+  rr = min(r, min(w * 0.5, h * 0.5));
+  gfx_roundrect(x, y, w, h, rr, 1);
+);
+
+function point_in_rect(px, py, x, y, w, h) (
+  px >= x && px <= (x + w) && py >= y && py <= (y + h);
+);
+
+function draw_param_card(id, x, y, w, h, label, val_str, norm, accent, hovered, active, sc) local(bar_x, bar_w, bar_h, bar_y, fill_w) (
+  // Card background
+  active ? set_hex(0x2B303D, 1) : hovered ? set_hex(0x262A35, 1) : set_hex(0x20242D, 1);
+  fill_rrect(x, y, w, h, 6 * sc);
+
+  // Border
+  active ? set_hex(accent, 0.95) : hovered ? set_hex(0x474E62, 1) : set_hex(0x303646, 1);
+  stroke_rrect(x, y, w, h, 6 * sc);
+
+  // Label
+  gfx_setfont(2);
+  set_hex(0x8D96AA, 1);
+  gfx_x = x; gfx_y = y + 6 * sc;
+  gfx_drawstr(label, 1, x + w, y + 20 * sc);
+
+  // Value
+  gfx_setfont(3);
+  set_hex(0xF0F3F8, 1);
+  gfx_x = x; gfx_y = y + 18 * sc;
+  gfx_drawstr(val_str, 1 | 4, x + w, y + h - 10 * sc);
+
+  // Normalized bar track
+  bar_x = x + 8 * sc;
+  bar_w = max(4, w - 16 * sc);
+  bar_h = max(3, 3.5 * sc);
+  bar_y = y + h - 9 * sc;
+  set_hex(0x14171D, 1);
+  fill_rrect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5);
+
+  // Normalized bar fill
+  fill_w = bar_w * clamp(norm, 0, 1);
+  fill_w > 0.5 ? (
+    set_hex(accent, active ? 1 : 0.85);
+    fill_rrect(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5);
+  );
+);
+
+function draw_energy_meter(x, y, w, h, label, db_val, fill_hex, mark_db, use_mark, sc) local(lbl_w, bar_x, bar_w, norm, mark_x) (
+  lbl_w = 28 * sc;
+  gfx_setfont(2);
+  set_hex(0x8D96AA, 1);
+  gfx_x = x; gfx_y = y;
+  gfx_drawstr(label, 4, x + lbl_w, y + h);
+
+  bar_x = x + lbl_w + 4 * sc;
+  bar_w = max(8, w - lbl_w - 4 * sc);
+  set_hex(0x13161C, 1);
+  fill_rrect(bar_x, y, bar_w, h, h * 0.5);
+
+  norm = clamp((db_val + 60) / 60, 0, 1);
+  norm > 0.002 ? (
+    db_val > 0 ? set_hex(0xFF4757, 0.95) : set_hex(fill_hex, 0.88);
+    fill_rrect(bar_x, y, bar_w * norm, h, h * 0.5);
+  );
+
+  use_mark ? (
+    mark_x = bar_x + bar_w * clamp((mark_db + 60) / 60, 0, 1);
+    set_hex(0xF0F3F8, 0.85);
+    gfx_line(mark_x, y - 2 * sc, mark_x, y + h + 2 * sc);
+  );
+
+  set_hex(0x2E3444, 0.9);
+  stroke_rrect(bar_x, y, bar_w, h, h * 0.5);
+);
+
+function apply_slider_change(id, new_val) (
+  id == 1 ? (
+    slider1 = clamp(floor(new_val * 10 + 0.5) / 10, -60, 0);
+    slider_automate(slider1);
+    sliderchange(slider1);
+  ) : id == 2 ? (
+    slider2 = clamp(floor(new_val * 10 + 0.5) / 10, -40, 0);
+    slider_automate(slider2);
+    sliderchange(slider2);
+  ) : id == 3 ? (
+    slider3 = clamp(floor(new_val + 0.5), 0, 1200);
+    slider_automate(slider3);
+    sliderchange(slider3);
+  ) : id == 4 ? (
+    slider4 = clamp(floor(new_val + 0.5), 0, 22000);
+    slider_automate(slider4);
+    sliderchange(slider4);
+  ) : id == 5 ? (
+    slider5 = new_val ? 1 : 0;
+    slider_automate(slider5);
+    sliderchange(slider5);
+  );
+  update_dsp();
+);
+
+update_dsp();
 
 @slider
-thresh=exp(slider1 * db2log);
-threshdb=slider1;
-ceiling=exp(slider2 * db2log);
-ceildb=slider2;
-makeup=exp((ceildb-threshdb) * db2log);
-makeupdb=ceildb-threshdb;
-peakdb = ceildb+25;
-peaklvl = exp(peakdb * db2log);
-release=slider3/1000;
-release==0 ? (reltime = overdb / 125) : (reltime = release);
-relcoef=exp(-1/(reltime * srate));
-
-freqLP = min(slider4,srate);
-xLP = exp(-2.0*$pi*freqLP/srate);
-a0LP = 1.0-xLP;
-b1LP = -xLP;
-
-listen = slider5;
-vol = exp(slider1/log2db);
+update_dsp();
 
 @sample
-
 s0 = spl0;
 s1 = spl1;
 
-sLFl = (tmplLP = a0LP*s0 - b1LP*tmplLP + cDenorm);
-sLFr = (tmprLP = a0LP*s1 - b1LP*tmprLP + cDenorm);
+// Single-pole LP/HP crossover (fixed: LP updated only once per sample)
+sLFl = (tmplLP = a0LP * s0 - b1LP * tmplLP + cDenorm);
+sLFr = (tmprLP = a0LP * s1 - b1LP * tmprLP + cDenorm);
 
-sHF0 = s0 - (tmplLP = a0LP*s0 - b1LP*tmplLP + cDenorm);
-sHF1 = s1 - (tmprLP = a0LP*s1 - b1LP*tmprLP + cDenorm);
+sHF0 = s0 - sLFl;
+sHF1 = s1 - sLFr;
 
-sHF0=sHF0*makeup;
-sHF1=sHF1*makeup;
+// Track pre-clip LF and HF peak energy for GUI meters
+lf_abs = max(abs(sLFl), abs(sLFr));
+hf_abs = max(abs(sHF0), abs(sHF1));
+lf_abs > ui_lf_peak ? ui_lf_peak = lf_abs;
+hf_abs > ui_hf_peak ? ui_hf_peak = hf_abs;
 
-abs0=abs(sHF0);
-abs1=abs(sHF1);
-overdbv = max(abs0, abs1);
-overdb = 2.08136898 * log(overdbv) * log2db - ceilingdb;
+// Apply makeup gain toward ceiling
+sHF0 *= makeup;
+sHF1 *= makeup;
 
-overdb > rundb ? (                                  // calculate overshoot (and thus GR)
-  rundb = overdb + atcoef * (rundb - overdb);       //    use attack and release to
-  ) : (                                               //    smoothly scale gain reduction
+// Overshoot detection (fixed: ceildb instead of ceilingdb, protected against log(0))
+overdbv = max(max(abs(sHF0), abs(sHF1)), cDenorm);
+overdb  = 2.08136898 * log(overdbv) * log2db - ceildb;
+
+overdb > rundb ? (
+  rundb = overdb + atcoef * (rundb - overdb);
+) : (
   rundb = overdb + relcoef * (rundb - overdb);
-  );
-overdb = max(0,rundb);
+);
+overdb = max(0, rundb);
 
-release == 0 ? (                                    // Auto-release?  Compute release time
+// Auto-release computation (fixed: protected against div/0 when overdb == 0)
+release == 0 ? (
   overdb > maxover ? (
     maxover = overdb;
-    reltime = overdb / 125;                         // release at constant 125 dB/sec.
-    relcoef = exp(-1/(reltime * srate));
+    reltime = max(overdb / 125, 0.001);
+    relcoef = exp(-1 / (reltime * srate));
   );
-  runmax = maxover + relcoef * (runmax - maxover);  // highest peak for setting att/rel decays in reltime
+  runmax = maxover + relcoef * (runmax - maxover);
   maxover = runmax;
 );
 
-gr_alpha_prec = gr_alpha;
-grnow = (abs((sHF0+sHF1)/2) - ceiling);
-gr_alpha = max(0, grnow);
-gr_alpha < (asd*gr_alpha_prec) ? (gr_alpha = asd*gr_alpha_prec );
+// Track max GR for GUI meter
+overdb > ui_gr_peak ? ui_gr_peak = overdb;
 
-gr = exp(overdb * db2log);
+// Apply gain reduction (fixed: negative sign to attenuate instead of boost)
+gr = exp(-overdb * db2log);
+sHF0 *= gr;
+sHF1 *= gr;
 
-sHF0*=gr;
-sHF1*=gr;
+// Safety clipper at ceiling + clip indicator flag
+(abs(sHF0) > ceiling || abs(sHF1) > ceiling) ? ui_clip_flag = 1;
+sHF0 = min(ceiling, abs(sHF0)) * sign(sHF0);
+sHF1 = min(ceiling, abs(sHF1)) * sign(sHF1);
 
-sHF0=min(ceiling,abs(sHF0))*sign(sHF0);             // If it gets past the limiter, whack it.
-sHF1=min(ceiling,abs(sHF1))*sign(sHF1);             // since we don't lookahead, some stuff will
+// Return HF band to original level relative to LF
+sHF0 *= vol;
+sHF1 *= vol;
 
-sHF0*=vol;
-sHF1*=vol;
-
-// monitor or sum bands
+// Monitor HF solo or sum bands
 listen == 1 ? (
-outL = (sHF0);
-outR = (sHF1);
+  outL = sHF0;
+  outR = sHF1;
 ) : (
-outL = (sLFl + sHF0);
-outR = (sLFr + sHF1);
+  outL = sLFl + sHF0;
+  outR = sLFr + sHF1;
 );
 
-spl0 = (outL);
-spl1 = (outR);
+out_abs = max(abs(outL), abs(outR));
+out_abs > ui_out_peak ? ui_out_peak = out_abs;
 
-@gfx 0 32
-gfx_setfont(1,"Helvetica",20, 'b');
+spl0 = outL;
+spl1 = outR;
 
-// Rectangle
-gfx_r=1; gfx_g=gfx_b=0;
-gfx_a=min(0.1*gr_alpha,1);
+@gfx 520 210
+// BGR background (#181A20)
+gfx_clear = 0x201A18;
 
-gfx_x=gfx_y=0;
-gfx_rectto(gfx_x + gfx_w , gfx_y + gfx_h);
-//gfx_y=(gfx_h/2);
-//gfx_x+= 10;
-//gfx_circle(gfx_x,gfx_y,10, gr_alpha);
+sc = gfx_ext_retina > 0 ? gfx_ext_retina : 1;
+sc != last_sc ? (
+  gfx_setfont(1, "Arial", floor(13 * sc), 'b'); // Title
+  gfx_setfont(2, "Arial", floor(10 * sc), 'b'); // Small labels / badges
+  gfx_setfont(3, "Arial", floor(13 * sc), 'b'); // Card values
+  gfx_setfont(4, "Arial", floor(10 * sc), 0);   // Scale ticks
+  gfx_setfont(5, "Arial", floor(12 * sc), 'b'); // Compact / GR readout
+  last_sc = sc;
+);
 
-//gfx_r=1; gfx_g=gfx_b=0; gfx_a=1;
-//gfx_x = 100; gfx_y = gfx_h/2;
-//gfx_rect(gfx_x, gfx_y, gr_alpha*10, 10);
+// Frame-rate independent timing
+now = time_precise();
+dt  = clamp(now - prev_t, 0.001, 0.1);
+prev_t = now;
 
-// Scritta
-gfx_r=gfx_g=gfx_b=gfx_a=1;
-gfx_x=gfx_y=0;
-gfx_drawstr("High Frequency Clipping", 1|4, gfx_w, gfx_h);
+// Snapshot & reset audio thread peak accumulators
+gr_now   = ui_gr_peak;   ui_gr_peak   = 0;
+lf_now   = ui_lf_peak;   ui_lf_peak   = 0;
+hf_now   = ui_hf_peak;   ui_hf_peak   = 0;
+out_now  = ui_out_peak;  ui_out_peak  = 0;
+clip_now = ui_clip_flag; ui_clip_flag = 0;
+
+// Smooth GR meter + peak hold
+gr_decay = exp(-dt / 0.16);
+gr_now >= disp_gr ? disp_gr = gr_now : disp_gr *= gr_decay;
+disp_gr < 0.02 ? disp_gr = 0;
+
+gr_now >= disp_gr_hold ? (
+  disp_gr_hold = gr_now;
+  disp_gr_hold_t = now;
+) : (now - disp_gr_hold_t) > 1.0 ? (
+  disp_gr_hold *= exp(-dt / 0.35);
+  disp_gr_hold < 0.05 ? disp_gr_hold = 0;
+);
+
+// Smooth energy meters (in dB)
+lf_db  = lin_to_db(lf_now);
+hf_db  = lin_to_db(hf_now);
+out_db = lin_to_db(out_now);
+
+m_fall = 32 * dt; // ~32 dB/s fallback
+lf_db  >= disp_lf  ? disp_lf  = lf_db  : disp_lf  = max(-60, disp_lf  - m_fall);
+hf_db  >= disp_hf  ? disp_hf  = hf_db  : disp_hf  = max(-60, disp_hf  - m_fall);
+out_db >= disp_out ? disp_out = out_db : disp_out = max(-60, disp_out - m_fall);
+
+// Smooth clip flash
+clip_now ? disp_clip = 1 : disp_clip = max(0, disp_clip - dt * 3.2);
+
+// Mouse edge detection
+mouse_down = (mouse_cap & 1) != 0;
+mouse_just_down = mouse_down && ((last_cap & 1) == 0);
+mouse_just_up   = (!mouse_down) && ((last_cap & 1) != 0);
+shift_held = (mouse_cap & 8) != 0;
+mouse_just_up ? drag_id = 0;
+
+pad = 12 * sc;
+gr_max_db = 24;
+compact = gfx_h < 105 * sc;
+
+// Color interpolation for active GR (amber -> coral -> red)
+gr_norm = clamp(disp_gr / gr_max_db, 0, 1);
+
+compact ? (
+  // === COMPACT STRIP MODE ===
+  pad_c = 6 * sc;
+  bh = max(14 * sc, gfx_h - 2 * pad_c);
+  by = (gfx_h - bh) * 0.5;
+
+  // Title tag
+  title_w = 42 * sc;
+  gfx_setfont(5);
+  set_hex(0xECEFF4, 1);
+  gfx_x = pad_c; gfx_y = by;
+  gfx_drawstr("HFT", 4, pad_c + title_w, by + bh);
+
+  // Listen toggle pill
+  listen_w = 56 * sc;
+  listen_x = gfx_w - pad_c - listen_w;
+  hov_listen = point_in_rect(mouse_x, mouse_y, listen_x, by, listen_w, bh);
+  mouse_just_down && hov_listen ? apply_slider_change(5, !slider5);
+
+  slider5 ? set_hex(0xFFB020, 1) : (hov_listen ? set_hex(0x303646, 1) : set_hex(0x232732, 1));
+  fill_rrect(listen_x, by, listen_w, bh, 4 * sc);
+  gfx_setfont(2);
+  slider5 ? set_hex(0x181A20, 1) : set_hex(0xB8C0D0, 1);
+  gfx_x = listen_x; gfx_y = by;
+  gfx_drawstr("SOLO", 1 | 4, listen_x + listen_w, by + bh);
+
+  // Clip LED
+  clip_w = 42 * sc;
+  clip_x = listen_x - pad_c - clip_w;
+  set_hex(0x302024, 1);
+  fill_rrect(clip_x, by, clip_w, bh, 4 * sc);
+  disp_clip > 0.01 ? (
+    set_hex(0xFF3B30, 0.25 + 0.75 * disp_clip);
+    fill_rrect(clip_x, by, clip_w, bh, 4 * sc);
+  );
+  gfx_setfont(2);
+  set_hex(disp_clip > 0.25 ? 0xFFFFFF : 0x8F7278, 1);
+  gfx_x = clip_x; gfx_y = by;
+  gfx_drawstr("CLIP", 1 | 4, clip_x + clip_w, by + bh);
+
+  // GR Bar
+  gr_x = pad_c + title_w + 4 * sc;
+  gr_w = max(20, clip_x - pad_c - gr_x);
+  set_hex(0x111318, 1);
+  fill_rrect(gr_x, by, gr_w, bh, 4 * sc);
+  gr_norm > 0.002 ? (
+    gfx_r = 0.96 + 0.04 * gr_norm;
+    gfx_g = 0.65 - 0.35 * gr_norm;
+    gfx_b = 0.14 + 0.06 * gr_norm;
+    gfx_a = 0.92;
+    fill_rrect(gr_x, by, gr_w * gr_norm, bh, 4 * sc);
+  );
+  disp_gr_hold > 0.05 ? (
+    hx = gr_x + gr_w * clamp(disp_gr_hold / gr_max_db, 0, 1);
+    set_hex(0xF5F7FA, 0.85);
+    gfx_line(hx, by + 2 * sc, hx, by + bh - 2 * sc);
+  );
+  set_hex(0x323848, 1);
+  stroke_rrect(gr_x, by, gr_w, bh, 4 * sc);
+
+  sprintf(#gr_s, "-%.1f dB", disp_gr);
+  gfx_setfont(5);
+  set_hex(0xF0F3F8, 0.95);
+  gfx_x = gr_x; gfx_y = by;
+  gfx_drawstr(#gr_s, 1 | 4, gr_x + gr_w, by + bh);
+) : (
+  // === FULL GUI MODE ===
+  // 1. Header bar
+  hdr_h = 28 * sc;
+  hdr_y = 10 * sc;
+
+  // Title + version
+  gfx_setfont(1);
+  set_hex(0xECEFF4, 1);
+  gfx_x = pad; gfx_y = hdr_y;
+  gfx_drawstr("HIGH FREQUENCY THICKENER", 4, gfx_w * 0.65, hdr_y + hdr_h);
+
+  // Subtle accent bar beneath title
+  set_hex(0xFF7B47, 0.85);
+  gfx_rect(pad, hdr_y + hdr_h - 1 * sc, 48 * sc, 2 * sc);
+
+  // LISTEN button
+  btn_h = 22 * sc;
+  btn_y = hdr_y + (hdr_h - btn_h) * 0.5;
+  listen_w = 68 * sc;
+  listen_x = gfx_w - pad - listen_w;
+  hov_listen = point_in_rect(mouse_x, mouse_y, listen_x, btn_y, listen_w, btn_h);
+  mouse_just_down && hov_listen ? apply_slider_change(5, !slider5);
+
+  slider5 ? set_hex(0xFFB020, 1) : (hov_listen ? set_hex(0x2F3545, 1) : set_hex(0x232732, 1));
+  fill_rrect(listen_x, btn_y, listen_w, btn_h, 5 * sc);
+  slider5 ? set_hex(0xFFC857, 1) : set_hex(0x363D4F, 1);
+  stroke_rrect(listen_x, btn_y, listen_w, btn_h, 5 * sc);
+  gfx_setfont(2);
+  slider5 ? set_hex(0x181A20, 1) : set_hex(0xC2CAD8, 1);
+  gfx_x = listen_x; gfx_y = btn_y;
+  slider5 ? gfx_drawstr("HF SOLO", 1 | 4, listen_x + listen_w, btn_y + btn_h) : gfx_drawstr("LISTEN", 1 | 4, listen_x + listen_w, btn_y + btn_h);
+
+  // CLIP LED pill
+  clip_w = 46 * sc;
+  clip_x = listen_x - 8 * sc - clip_w;
+  set_hex(0x2A1E22, 1);
+  fill_rrect(clip_x, btn_y, clip_w, btn_h, 5 * sc);
+  disp_clip > 0.01 ? (
+    set_hex(0xFF3B30, 0.25 + 0.75 * disp_clip);
+    fill_rrect(clip_x, btn_y, clip_w, btn_h, 5 * sc);
+  );
+  disp_clip > 0.2 ? set_hex(0xFF6B63, 1) : set_hex(0x473036, 1);
+  stroke_rrect(clip_x, btn_y, clip_w, btn_h, 5 * sc);
+  gfx_setfont(2);
+  set_hex(disp_clip > 0.25 ? 0xFFFFFF : 0x997880, 1);
+  gfx_x = clip_x; gfx_y = btn_y;
+  gfx_drawstr("CLIP", 1 | 4, clip_x + clip_w, btn_y + btn_h);
+
+  // Version tag
+  gfx_setfont(4);
+  set_hex(0x6E778B, 1);
+  gfx_x = clip_x - 52 * sc; gfx_y = btn_y;
+  gfx_drawstr("v1.2.0", 2 | 4, clip_x - 10 * sc, btn_y + btn_h);
+
+  // 2. Main Gain Reduction meter panel
+  card_h = clamp(gfx_h * 0.30, 50 * sc, 64 * sc);
+  card_y = gfx_h - pad - card_h;
+  gr_panel_y = hdr_y + hdr_h + 10 * sc;
+  gr_panel_h = max(52 * sc, min(68 * sc, (card_y - gr_panel_y - 10 * sc) * 0.62));
+
+  set_hex(0x1E2129, 1);
+  fill_rrect(pad, gr_panel_y, gfx_w - 2 * pad, gr_panel_h, 6 * sc);
+  set_hex(0x2E3444, 1);
+  stroke_rrect(pad, gr_panel_y, gfx_w - 2 * pad, gr_panel_h, 6 * sc);
+
+  mx = pad + 10 * sc;
+  mw = max(40, gfx_w - 2 * pad - 20 * sc);
+
+  // Top label & readout inside GR panel
+  gfx_setfont(2);
+  set_hex(0x8D96AA, 1);
+  gfx_x = mx; gfx_y = gr_panel_y + 6 * sc;
+  gfx_drawstr("GAIN REDUCTION", 4, mx + mw * 0.5, gr_panel_y + 18 * sc);
+
+  sprintf(#gr_read, "-%.1f dB   (PK -%.1f)", disp_gr, disp_gr_hold);
+  gfx_setfont(2);
+  disp_gr > 0.2 ? set_hex(0xFFB020, 1) : set_hex(0xA6AFC2, 1);
+  gfx_x = mx + mw * 0.45; gfx_y = gr_panel_y + 6 * sc;
+  gfx_drawstr(#gr_read, 2 | 4, mx + mw, gr_panel_y + 18 * sc);
+
+  // GR bar track
+  gr_bar_y = gr_panel_y + 22 * sc;
+  gr_bar_h = max(10 * sc, min(16 * sc, gr_panel_h - 37 * sc));
+  set_hex(0x12141A, 1);
+  fill_rrect(mx, gr_bar_y, mw, gr_bar_h, 4 * sc);
+
+  // Active GR bar fill
+  gr_norm > 0.002 ? (
+    gfx_r = 0.96 + 0.04 * gr_norm;
+    gfx_g = 0.65 - 0.38 * gr_norm;
+    gfx_b = 0.14 + 0.06 * gr_norm;
+    gfx_a = 0.94;
+    fill_rrect(mx, gr_bar_y, mw * gr_norm, gr_bar_h, 4 * sc);
+  );
+
+  // Scale ticks: 0, -3, -6, -12, -18, -24 dB
+  gfx_setfont(4);
+  tick_y = gr_bar_y + gr_bar_h + 1 * sc;
+  i = 0;
+  loop(6,
+    tdb = (i == 0 ? 0 : i == 1 ? 3 : i == 2 ? 6 : i == 3 ? 12 : i == 4 ? 18 : 24);
+    tx = mx + mw * (tdb / gr_max_db);
+    set_hex(0x3E4658, 0.75);
+    gfx_line(tx, gr_bar_y, tx, gr_bar_y + gr_bar_h);
+    tdb == 0 ? strcpy(#tstr, "0") : sprintf(#tstr, "-%d", tdb);
+    set_hex(0x737C91, 1);
+    t_align = (i == 0 ? 0 : i == 5 ? 2 : 1);
+    t_l = (i == 0 ? tx : tx - 18 * sc);
+    t_r = (i == 5 ? tx : tx + 18 * sc);
+    gfx_x = t_l; gfx_y = tick_y;
+    gfx_drawstr(#tstr, t_align, t_r, tick_y + 12 * sc);
+    i += 1;
+  );
+
+  // Peak hold marker on GR bar
+  disp_gr_hold > 0.05 ? (
+    hx = mx + mw * clamp(disp_gr_hold / gr_max_db, 0, 1);
+    set_hex(0xF5F7FA, 0.92);
+    gfx_rect(hx - 1 * sc, gr_bar_y - 1 * sc, max(2, 2 * sc), gr_bar_h + 2 * sc);
+  );
+
+  set_hex(0x323848, 0.9);
+  stroke_rrect(mx, gr_bar_y, mw, gr_bar_h, 4 * sc);
+
+  // 3. Band Energy Strip (LF / HF with Threshold marker / OUT)
+  en_y = gr_panel_y + gr_panel_h + 8 * sc;
+  en_h = max(8 * sc, min(11 * sc, card_y - en_y - 10 * sc));
+  en_gap = 12 * sc;
+  en_w = (gfx_w - 2 * pad - 2 * en_gap) / 3;
+
+  draw_energy_meter(pad,                    en_y, en_w, en_h, "LF",  disp_lf,  0x4EA8DE, 0,       0, sc);
+  draw_energy_meter(pad + en_w + en_gap,    en_y, en_w, en_h, "HF",  disp_hf,  0xFF7B47, slider1, 1, sc);
+  draw_energy_meter(pad + 2*(en_w+en_gap),  en_y, en_w, en_h, "OUT", disp_out, 0x4CD98A, 0,       0, sc);
+
+  // 4. Interactive Parameter Cards
+  gap = 8 * sc;
+  cw = (gfx_w - 2 * pad - 3 * gap) / 4;
+
+  // Format card values
+  sprintf(#v1, "%.1f dB", slider1);
+  sprintf(#v2, "%.1f dB", slider2);
+  slider3 == 0 ? strcpy(#v3, "AUTO") : sprintf(#v3, "%.0f ms", slider3);
+  slider4 >= 1000 ? sprintf(#v4, "%.2f kHz", slider4 / 1000) : sprintf(#v4, "%.0f Hz", slider4);
+
+  // Handle mouse interaction on the 4 cards
+  i = 0;
+  loop(4,
+    id = i + 1;
+    cx = pad + i * (cw + gap);
+    hov = point_in_rect(mouse_x, mouse_y, cx, card_y, cw, card_h);
+
+    mouse_just_down && hov ? (
+      (now - last_click_t) < 0.32 && last_click_id == id ? (
+        // Double-click reset to defaults
+        def_v = (id == 1 ? 0.0 : id == 2 ? -0.1 : id == 3 ? 0 : 8000);
+        apply_slider_change(id, def_v);
+        drag_id = 0;
+        last_click_id = 0;
+      ) : (
+        drag_id = id;
+        drag_start_y = mouse_y;
+        drag_start_v = (id == 1 ? slider1 : id == 2 ? slider2 : id == 3 ? slider3 : freq_to_norm(slider4));
+        last_click_t = now;
+        last_click_id = id;
+      );
+    );
+
+    // Mouse wheel adjustment when hovering
+    hov && mouse_wheel != 0 ? (
+      wdir = mouse_wheel > 0 ? 1 : -1;
+      mouse_wheel = 0;
+      id == 1 ? apply_slider_change(1, slider1 + wdir * (shift_held ? 0.1 : 1.0)) :
+      id == 2 ? apply_slider_change(2, slider2 + wdir * (shift_held ? 0.1 : 0.5)) :
+      id == 3 ? apply_slider_change(3, slider3 + wdir * (shift_held ? 1 : 25)) :
+      id == 4 ? apply_slider_change(4, norm_to_freq(freq_to_norm(slider4) + wdir * (shift_held ? 0.005 : 0.025)));
+    );
+
+    i += 1;
+  );
+
+  // Active vertical drag
+  mouse_down && drag_id >= 1 && drag_id <= 4 ? (
+    dy = (drag_start_y - mouse_y) / (shift_held ? 500 * sc : 130 * sc);
+    drag_id == 1 ? apply_slider_change(1, drag_start_v + dy * 60) :
+    drag_id == 2 ? apply_slider_change(2, drag_start_v + dy * 40) :
+    drag_id == 3 ? apply_slider_change(3, drag_start_v + dy * 1200) :
+    drag_id == 4 ? apply_slider_change(4, norm_to_freq(drag_start_v + dy));
+  );
+
+  // Draw cards
+  draw_param_card(1, pad + 0 * (cw + gap), card_y, cw, card_h, "THRESHOLD", #v1, (slider1 + 60) / 60,  0xFF7B47, point_in_rect(mouse_x, mouse_y, pad + 0*(cw+gap), card_y, cw, card_h), drag_id == 1, sc);
+  draw_param_card(2, pad + 1 * (cw + gap), card_y, cw, card_h, "CEILING",   #v2, (slider2 + 40) / 40,  0xFFB020, point_in_rect(mouse_x, mouse_y, pad + 1*(cw+gap), card_y, cw, card_h), drag_id == 2, sc);
+  draw_param_card(3, pad + 2 * (cw + gap), card_y, cw, card_h, "RELEASE",   #v3, slider3 / 1200,       0x4EA8DE, point_in_rect(mouse_x, mouse_y, pad + 2*(cw+gap), card_y, cw, card_h), drag_id == 3, sc);
+  draw_param_card(4, pad + 3 * (cw + gap), card_y, cw, card_h, "CROSSOVER", #v4, freq_to_norm(slider4), 0x4CD98A, point_in_rect(mouse_x, mouse_y, pad + 3*(cw+gap), card_y, cw, card_h), drag_id == 4, sc);
+);
+
+last_cap = mouse_cap;

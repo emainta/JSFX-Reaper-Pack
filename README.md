@@ -6,6 +6,13 @@ My Pack of JSFX for Reaper.
 - *High Frequency Thickener* : aka HFT, high frequency limiter which give an analog touch to the mix;
 - *Simple Volume Slider* : a simple volume slider can always be useful;
 
+## Changelog
+
+### 2026-12-21 (`dev`)
+- **High Frequency Thickener v1.2.0**: fixed crossover/GR/auto-release DSP bugs, redesigned HiDPI pure-JSFX GUI with GR + LF/HF/OUT meters, `CLIP` LED, clickable `LISTEN` toggle, interactive parameter cards, and compact strip mode.
+- **Cleanup**: removed duplicate `High Frequency Thickener/Addensante Analogico (GUI)`.
+- **Repository**: imported `JSFX-dev` files into the `dev` branch.
+
 ## Generic To do list
 - [ ] Add image for every plugin
 - [ ] Add zip Downloader
