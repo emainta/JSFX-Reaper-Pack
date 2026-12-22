@@ -10,7 +10,7 @@
 // PLUG-IN YOU RELINQUISH YOUR CLAIM TO SUE IT'S AUTHOR, AS WELL AS THE CLAIM TO
 // ENTRUST SOMEBODY ELSE WITH DOING SO.
 
-/* 
+/*
 Based on Michael Gruhn JSFX:
   - 4-Band Splitter (LOSER)
   - 4-Band EQ (LOSER)
@@ -18,287 +18,1052 @@ Based on Michael Gruhn JSFX:
 (C) 2006, Michael Gruhn.
 */
 desc:MTS w GUI (Multiband Transient Shaper)
-desc:Multiband Transient Shaper
+desc:Multiband Transient Shaper (v 1.1.0)
+
+// Release notes v 1.1.0
+// - Fixed shared tmpEnv1/2/3 state across bands (independent envelope followers per band)
+// - Fixed @gfx literal dimensions, NaN-safe 3-decade log frequency axis, dynamic resize layout
+// - Fixed positive meter decay exponent (now frame-rate independent in dB with peak hold)
+// - Added 5 ms gain smoothing, division-by-zero protection, Nyquist crossover clamping
+// - Added transparent dual IN/OUT FFT spectrum analyzer behind the band plot
+// - Added 10-second auto-reset for output max peak hold & clip indicator
+// - Added per-band x2 range toggle (up to +/-200% Attack/Sustain)
+// - Hidden stock REAPER sliders (still fully automatable)
+// - Minimal flat dark HiDPI GUI matching HFT/SVS with draggable crossovers, band gain handles,
+//   dB transient meters, horizontal band faders, output meter and clip LED
 
 // LOW
-slider1:0<-24,24,1>Low Gain(dB)
+slider1:0<-24,24,1>-Low Gain (dB)
+slider2:0<-100,100,1>-Low Attack (%)
+slider3:0<-100,100,1>-Low Sustain (%)
+slider4:200<0,22000,1>-Low / Low-Mid Frequency (Hz)
 
-slider2:0<-100,100,1>Attack (%)
-slider3:0<-100,100,1>Sustain (%)
-
-slider4:200<0,22000,1>Frequency (Hz) 
 // LOW MID
-slider5:0<-24,24,1>Low Mid Gain(dB) 
-
-slider6:0<-100,100,1>Attack (%)
-slider7:0<-100,100,1>Sustain (%)
-
-slider8:2000<0,22000,1>Frequency (Hz) 
+slider5:0<-24,24,1>-Low Mid Gain (dB)
+slider6:0<-100,100,1>-Low Mid Attack (%)
+slider7:0<-100,100,1>-Low Mid Sustain (%)
+slider8:2000<0,22000,1>-Low-Mid / High-Mid Frequency (Hz)
 
 // HIGH MID
-slider9:0<-24,24,1>High Mid Gain(dB) 
-
-slider10:0<-100,100,1>Attack (%)
-slider11:0<-100,100,1>Sustain (%)
-
-slider12:5000<0,22000,1>Frequency (Hz) 
+slider9:0<-24,24,1>-High Mid Gain (dB)
+slider10:0<-100,100,1>-High Mid Attack (%)
+slider11:0<-100,100,1>-High Mid Sustain (%)
+slider12:5000<0,22000,1>-High-Mid / High Frequency (Hz)
 
 // HIGH
-
-slider13:0<-24,24,1>High Gain(dB) 
-
-slider14:0<-100,100,1>Attack (%)
-slider15:0<-100,100,1>Sustain (%)
+slider13:0<-24,24,1>-High Gain (dB)
+slider14:0<-100,100,1>-High Attack (%)
+slider15:0<-100,100,1>-High Sustain (%)
 
 // General
+slider16:0<-24,24,1>-Output (dB)
 
-slider16:0<-24,24,1>Output (dB) 
+// Range multipliers (x2 => +/-200% Attack/Sustain)
+slider17:0<0,1,1{1x,2x}>-Low Range (x2)
+slider18:0<0,1,1{1x,2x}>-Low Mid Range (x2)
+slider19:0<0,1,1{1x,2x}>-High Mid Range (x2)
+slider20:0<0,1,1{1x,2x}>-High Range (x2)
 
-
-// Pins
 in_pin:left input
 in_pin:right input
 out_pin:left output
 out_pin:right output
 
 @init
-ext_noinit = 1.0;
-meter_decay = exp(-1/srate);
-//EQ
-cDenorm=10^-30;
-cAmpDB = 8.65617025;
+ext_noinit = 1;
+gfx_ext_retina = 1;
 
-//TD
-b1Env1 = -exp(-30 / srate );
+cDenorm = 10^-30;
+cAmpDB  = 8.6858896380650365530225783783321; // 20 / ln(10)
+smooth_coef = exp(-1 / (0.005 * srate));     // 5 ms gain smoothing
+
+// Transient detector envelope coefficients
+b1Env1 = -exp(-30 / srate);
 a0Env1 = 1.0 + b1Env1;
-b1Env2 = -exp(-1250 / srate );
+b1Env2 = -exp(-1250 / srate);
 a0Env2 = 1.0 + b1Env2;
-b1Env3 = -exp(-3 / srate );
+b1Env3 = -exp(-3 / srate);
 a0Env3 = 1.0 + b1Env3;
 
-freqLOW = 200; freqMID = 2000; freqHI = 5000;
-weedth = 700;
-gfl1 = (log10(freqLOW-20)*weedth)/log10(22000.0);
-gfl2 = (log10(freqMID-20)*weedth)/log10(22000.0);
-gfl3 = (log10(freqHI-20)*weedth)/log10(22000.0);
+// Independent crossover filter states
+tmplMID = 0; tmprMID = 0;
+tmplLOW = 0; tmprLOW = 0;
+tmplHI  = 0; tmprHI  = 0;
 
-function map(value, start1, stop1, start2, stop2) 
-  (
-    outgoing =  start2 + (stop2 - start2) * ((value - start1) / (stop1 - start1));
+// Independent envelope follower states per band
+tmpEnv1L = 0;  tmpEnv2L = 0;  tmpEnv3L = 0;
+tmpEnv1LM = 0; tmpEnv2LM = 0; tmpEnv3LM = 0;
+tmpEnv1HM = 0; tmpEnv2HM = 0; tmpEnv3HM = 0;
+tmpEnv1H = 0;  tmpEnv2H = 0;  tmpEnv3H = 0;
+
+// Shared @sample -> @gfx accumulators (boost max / cut min in dB)
+ui_bst_0 = 0; ui_bst_1 = 0; ui_bst_2 = 0; ui_bst_3 = 0;
+ui_cut_0 = 0; ui_cut_1 = 0; ui_cut_2 = 0; ui_cut_3 = 0;
+ui_out_l = 0; ui_out_r = 0; ui_clip = 0;
+
+// Smoothed display state
+disp_bst_0 = 0; disp_bst_1 = 0; disp_bst_2 = 0; disp_bst_3 = 0;
+disp_cut_0 = 0; disp_cut_1 = 0; disp_cut_2 = 0; disp_cut_3 = 0;
+hold_bst_0 = 0; hold_bst_1 = 0; hold_bst_2 = 0; hold_bst_3 = 0;
+hold_cut_0 = 0; hold_cut_1 = 0; hold_cut_2 = 0; hold_cut_3 = 0;
+hold_t_0 = 0; hold_t_1 = 0; hold_t_2 = 0; hold_t_3 = 0;
+
+disp_out_l = -60; disp_out_r = -60;
+hold_out_l = -60; hold_out_r = -60;
+hold_out_lt = 0;  hold_out_rt = 0;
+clip_lat = 0;
+clip_t   = 0;
+PEAK_HOLD_SEC = 10.0;
+
+// Dual IN/OUT FFT spectrum analyzer buffers (2048-pt Hann window)
+FFT_N        = 2048;
+HALF_N       = 1024;
+FFT_MASK     = FFT_N - 1;
+FFT_NORM     = 4.0 / FFT_N; // single-sided + Hann gain compensation
+buf_in_ring  = 0;           // 0..2047
+buf_out_ring = 2048;        // 2048..4095
+buf_win      = 4096;        // 4096..6143
+buf_fft_in   = 6144;        // 6144..10239
+buf_fft_out  = 10240;       // 10240..14335
+buf_mag_in   = 14336;       // 14336..15359
+buf_mag_out  = 15360;       // 15360..16383
+fft_pos      = 0;
+
+i = 0;
+loop(FFT_N,
+  buf_win[i] = 0.5 - 0.5 * cos(2 * $pi * i / (FFT_N - 1));
+  buf_in_ring[i] = 0;
+  buf_out_ring[i] = 0;
+  i += 1;
+);
+i = 0;
+loop(HALF_N,
+  buf_mag_in[i] = -96;
+  buf_mag_out[i] = -96;
+  i += 1;
+);
+
+// UI interaction state
+prev_t        = time_precise();
+last_cap      = 0;
+last_sc       = 0;
+drag_kind     = 0; // 0=none, 1=xover, 2=band-gain-plot, 3=fader-horiz, 4=fader-vert
+drag_id       = 0; // xover 1..3, band 0..3, slider 1..16
+drag_start_y  = 0;
+drag_start_v  = 0;
+last_click_t  = 0;
+last_click_k  = 0;
+last_click_id = 0;
+
+function clamp(v, lo, hi) (
+  min(hi, max(lo, v));
+);
+
+function lin_to_db(x) (
+  x <= cDenorm ? -96 : max(-96, log(x) * cAmpDB);
+);
+
+function freq_to_norm(f) (
+  log10(clamp(f, 20, 20000) / 20) / 3; // exact 3 decades: 20 -> 200 -> 2k -> 20k
+);
+
+function norm_to_freq(n) (
+  20 * pow(10, clamp(n, 0, 1) * 3);
+);
+
+function set_hex(rgb, a) (
+  gfx_r = ((rgb >> 16) & 255) / 255;
+  gfx_g = ((rgb >> 8)  & 255) / 255;
+  gfx_b = ( rgb        & 255) / 255;
+  gfx_a = a;
+);
+
+function point_in_rect(px, py, x, y, w, h) (
+  px >= x && px <= (x + w) && py >= y && py <= (y + h);
+);
+
+function update_dsp() (
+  max_f = min(20000, srate * 0.49);
+
+  tgt_lVol   = exp(slider1 / cAmpDB);
+  tgt_lmVol  = exp(slider5 / cAmpDB);
+  tgt_hmVol  = exp(slider9 / cAmpDB);
+  tgt_hVol   = exp(slider13 / cAmpDB);
+  tgt_outVol = exp(slider16 / cAmpDB);
+
+  freqHI  = clamp(max(slider12, slider8), 20, max_f);
+  xHI     = exp(-2.0 * $pi * freqHI / srate);
+  a0HI    = 1.0 - xHI;
+  b1HI    = -xHI;
+
+  freqMID = clamp(min(max(slider8, slider4), freqHI), 20, max_f);
+  xMID    = exp(-2.0 * $pi * freqMID / srate);
+  a0MID   = 1.0 - xMID;
+  b1MID   = -xMID;
+
+  freqLOW = clamp(min(slider4, freqMID), 20, max_f);
+  xLOW    = exp(-2.0 * $pi * freqLOW / srate);
+  a0LOW   = 1.0 - xLOW;
+  b1LOW   = -xLOW;
+
+  mL  = slider17 ? 2.0 : 1.0;
+  mLM = slider18 ? 2.0 : 1.0;
+  mHM = slider19 ? 2.0 : 1.0;
+  mH  = slider20 ? 2.0 : 1.0;
+
+  attackL  = (slider2 / 100) * mL;   sustainL  = (slider3 / 50) * mL;
+  attackLM = (slider6 / 100) * mLM;  sustainLM = (slider7 / 50) * mLM;
+  attackHM = (slider10 / 100) * mHM; sustainHM = (slider11 / 50) * mHM;
+  attackH  = (slider14 / 100) * mH;  sustainH  = (slider15 / 50) * mH;
+);
+
+function set_slider_val(id, val) local(max_f, v) (
+  max_f = min(20000, srate * 0.49);
+  id == 1  ? (slider1  = clamp(floor(val + 0.5), -24, 24); slider_automate(slider1);  sliderchange(slider1);)  :
+  id == 2  ? (slider2  = clamp(floor(val + 0.5), -100, 100); slider_automate(slider2); sliderchange(slider2);) :
+  id == 3  ? (slider3  = clamp(floor(val + 0.5), -100, 100); slider_automate(slider3); sliderchange(slider3);) :
+  id == 4  ? (slider4  = clamp(floor(val + 0.5), 20, min(slider8 - 10, max_f)); slider_automate(slider4); sliderchange(slider4);) :
+  id == 5  ? (slider5  = clamp(floor(val + 0.5), -24, 24); slider_automate(slider5);  sliderchange(slider5);)  :
+  id == 6  ? (slider6  = clamp(floor(val + 0.5), -100, 100); slider_automate(slider6); sliderchange(slider6);) :
+  id == 7  ? (slider7  = clamp(floor(val + 0.5), -100, 100); slider_automate(slider7); sliderchange(slider7);) :
+  id == 8  ? (slider8  = clamp(floor(val + 0.5), max(30, slider4 + 10), min(slider12 - 10, max_f)); slider_automate(slider8); sliderchange(slider8);) :
+  id == 9  ? (slider9  = clamp(floor(val + 0.5), -24, 24); slider_automate(slider9);  sliderchange(slider9);)  :
+  id == 10 ? (slider10 = clamp(floor(val + 0.5), -100, 100); slider_automate(slider10); sliderchange(slider10);) :
+  id == 11 ? (slider11 = clamp(floor(val + 0.5), -100, 100); slider_automate(slider11); sliderchange(slider11);) :
+  id == 12 ? (slider12 = clamp(floor(val + 0.5), max(40, slider8 + 10), max_f); slider_automate(slider12); sliderchange(slider12);) :
+  id == 13 ? (slider13 = clamp(floor(val + 0.5), -24, 24); slider_automate(slider13); sliderchange(slider13);) :
+  id == 14 ? (slider14 = clamp(floor(val + 0.5), -100, 100); slider_automate(slider14); sliderchange(slider14);) :
+  id == 15 ? (slider15 = clamp(floor(val + 0.5), -100, 100); slider_automate(slider15); sliderchange(slider15);) :
+  id == 16 ? (slider16 = clamp(floor(val + 0.5), -24, 24); slider_automate(slider16); sliderchange(slider16);) :
+  id == 17 ? (slider17 = val ? 1 : 0; slider_automate(slider17); sliderchange(slider17);) :
+  id == 18 ? (slider18 = val ? 1 : 0; slider_automate(slider18); sliderchange(slider18);) :
+  id == 19 ? (slider19 = val ? 1 : 0; slider_automate(slider19); sliderchange(slider19);) :
+  id == 20 ? (slider20 = val ? 1 : 0; slider_automate(slider20); sliderchange(slider20););
+  update_dsp();
+);
+
+function get_slider_val(id) (
+  id == 1  ? slider1  : id == 2  ? slider2  : id == 3  ? slider3  : id == 4  ? slider4  :
+  id == 5  ? slider5  : id == 6  ? slider6  : id == 7  ? slider7  : id == 8  ? slider8  :
+  id == 9  ? slider9  : id == 10 ? slider10 : id == 11 ? slider11 : id == 12 ? slider12 :
+  id == 13 ? slider13 : id == 14 ? slider14 : id == 15 ? slider15 : id == 16 ? slider16 :
+  id == 17 ? slider17 : id == 18 ? slider18 : id == 19 ? slider19 : slider20;
+);
+
+function sample_fft_db(mag_buf, px, step, plot_w) local(f0, f1, bf0, bf1, b0, b1, bi, frac, m, k) (
+  f0 = norm_to_freq(px / plot_w);
+  f1 = norm_to_freq((px + step) / plot_w);
+  bf0 = f0 * FFT_N / srate;
+  bf1 = f1 * FFT_N / srate;
+  b0 = clamp(floor(bf0), 1, HALF_N - 2);
+  b1 = clamp(floor(bf1), b0, HALF_N - 1);
+  b1 == b0 ? (
+    frac = clamp(bf0 - b0, 0, 1);
+    m = mag_buf[b0] + (mag_buf[b0 + 1] - mag_buf[b0]) * frac;
+  ) : (
+    m = -96;
+    k = b0;
+    loop(b1 - b0 + 1,
+      mag_buf[k] > m ? m = mag_buf[k];
+      k += 1;
+    );
+  );
+  m;
+);
+
+function draw_spectrum_layer(mag_buf, plot_x, plot_y, plot_w, plot_h, hex_col, fill_a, line_a, sc) local(step, px, db, yy, prev_x, prev_y, bot_y, bar_h) (
+  step  = max(2, floor(2 * sc));
+  bot_y = plot_y + plot_h;
+  prev_x = plot_x;
+  prev_y = bot_y;
+  px = 0;
+  while (px < plot_w) (
+    db = sample_fft_db(mag_buf, px, step, plot_w);
+    // Display range: -72 dB (bottom) .. 0 dB (top)
+    yy = bot_y - clamp((db + 72) / 72, 0, 1) * plot_h;
+    bar_h = bot_y - yy;
+    bar_h > 0.5 ? (
+      set_hex(hex_col, fill_a);
+      gfx_rect(plot_x + px, yy, min(step, plot_w - px), bar_h);
+    );
+    px > 0 ? (
+      set_hex(hex_col, line_a);
+      gfx_line(prev_x, prev_y, plot_x + px, yy);
+    );
+    prev_x = plot_x + px;
+    prev_y = yy;
+    px += step;
+  );
+);
+
+function draw_bipolar_fader(x, y, w, h, label, val_str, norm, hovered, active, sc) local(flx, flw, flh, fly, mid_x, tx, fx_s, fx_w) (
+  active ? (
+    set_hex(0x202024, 1);
+    gfx_rect(x, y, w, h);
+  ) : hovered ? (
+    set_hex(0x1B1B1F, 1);
+    gfx_rect(x, y, w, h);
   );
 
+  // Label (left) & Value (right)
+  gfx_setfont(2);
+  set_hex(active ? 0xD97A4A : 0x7E7E8A, 1);
+  gfx_x = x + 6 * sc; gfx_y = y + 2 * sc;
+  gfx_drawstr(label, 4, x + w * 0.58, y + 14 * sc);
+
+  gfx_setfont(4);
+  set_hex(0xE8E8EC, 1);
+  gfx_x = x + w * 0.45; gfx_y = y + 2 * sc;
+  gfx_drawstr(val_str, 2 | 4, x + w - 6 * sc, y + 14 * sc);
+
+  // Fader track
+  flx = x + 6 * sc;
+  flw = max(12, w - 12 * sc);
+  flh = max(7, 8 * sc);
+  fly = y + h - flh - 3 * sc;
+
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(flx, fly, flw, flh);
+  set_hex(active ? 0x45454F : 0x2B2B31, 1);
+  gfx_rect(flx, fly, flw, 1);
+  gfx_rect(flx, fly + flh - 1, flw, 1);
+  gfx_rect(flx, fly, 1, flh);
+  gfx_rect(flx + flw - 1, fly, 1, flh);
+
+  // Center-anchored bipolar fill
+  mid_x = flx + flw * 0.5;
+  tx    = flx + flw * clamp(norm, 0, 1);
+  fx_s  = min(mid_x, tx);
+  fx_w  = abs(tx - mid_x);
+  set_hex(0xD97A4A, active ? 1 : 0.85);
+  fx_w > 0.5 ? gfx_rect(fx_s, fly + 1, fx_w, flh - 2);
+
+  set_hex(0x666672, 1);
+  gfx_rect(mid_x, fly - 2 * sc, max(1, 1 * sc), flh + 4 * sc);
+
+  set_hex(0xF0F0F4, active ? 1 : 0.92);
+  gfx_rect(tx - 1.5 * sc, fly - 2 * sc, max(3, 3 * sc), flh + 4 * sc);
+);
+
+function draw_vert_out_bar(x, y, w, h, pk_db, hold_db, sc) local(n, nh, z_y) (
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(x, y, w, h);
+
+  n = clamp((pk_db + 48) / 54, 0, 1); // -48 .. +6 dB
+  n > 0.002 ? (
+    pk_db > 0 ? set_hex(0xD94141, 0.95) : set_hex(0xD97A4A, 0.85);
+    gfx_rect(x, y + h * (1 - n), w, h * n);
+  );
+
+  // 0 dB notch
+  z_y = y + h * (6 / 54);
+  set_hex(0x5E5E68, 1);
+  gfx_rect(x - 2 * sc, z_y, w + 4 * sc, max(1, 1 * sc));
+
+  // Peak hold
+  hold_db > -47.5 ? (
+    nh = clamp((hold_db + 48) / 54, 0, 1);
+    hold_db > 0 ? set_hex(0xD94141, 1) : set_hex(0xF0F0F4, 0.9);
+    gfx_rect(x, y + h * (1 - nh), w, max(1, 1.5 * sc));
+  );
+);
+
+// Initialize smoothed gains immediately on load
+update_dsp();
+cur_lVol   = tgt_lVol;
+cur_lmVol  = tgt_lmVol;
+cur_hmVol  = tgt_hmVol;
+cur_hVol   = tgt_hVol;
+cur_outVol = tgt_outVol;
+
 @slider
-//eq
-lVol = exp(slider1/cAmpDB); 
-
-lmVol = exp(slider5/cAmpDB); 
-hmVol = exp(slider9/cAmpDB); 
-hVol = exp(slider13/cAmpDB); 
-outVol = exp(slider16/cAmpDB); 
-
-freqHI = max(min(slider12,srate),slider8);
-xHI = exp(-2.0*$pi*freqHI/srate);
-a0HI = 1.0-xHI;
-b1HI = -xHI;
-
-freqMID = max(min(min(slider8,srate),slider12),slider4);
-xMID = exp(-2.0*$pi*freqMID/srate);
-a0MID = 1.0-xMID;
-b1MID = -xMID;
-
-freqLOW = min(min(slider4,srate),slider8);
-xLOW = exp(-2.0*$pi*freqLOW/srate);
-a0LOW = 1.0-xLOW;
-b1LOW = -xLOW;
-
-// TRANSIENT
-
-//LOW
-attackL=slider2/100;
-sustainL=slider3/50;
-//vol = 2^(slider3/6);
-
-//LOWMID
-attackLM=slider6/100;
-sustainLM=slider7/50;
-//HIMID
-attackHM=slider10/100;
-sustainHM=slider11/50;
-//HIGH
-attackH=slider14/100;
-sustainH=slider15/50;
-
-// graphics
-gfl1 = (log10(freqLOW-20)*gfx_w)/log10(22000.0);
-gfl2 = (log10(freqMID-20)*gfx_w)/log10(22000.0);
-gfl3 = (log10(freqHI-20)*gfx_w)/log10(22000.0);
-
-
+update_dsp();
 
 @sample
-// EQ
+// Smooth band and output gains (5 ms)
+cur_lVol   = tgt_lVol   + smooth_coef * (cur_lVol   - tgt_lVol);
+cur_lmVol  = tgt_lmVol  + smooth_coef * (cur_lmVol  - tgt_lmVol);
+cur_hmVol  = tgt_hmVol  + smooth_coef * (cur_hmVol  - tgt_hmVol);
+cur_hVol   = tgt_hVol   + smooth_coef * (cur_hVol   - tgt_hVol);
+cur_outVol = tgt_outVol + smooth_coef * (cur_outVol - tgt_outVol);
+
+// 4-band crossover split (clean dedicated variables)
 s0 = spl0;
 s1 = spl1;
 
-low0 = (tmplMID = a0MID*s0 - b1MID*tmplMID + cDenorm);
-low1 = (tmprMID = a0MID*s1 - b1MID*tmprMID + cDenorm);
+low0 = (tmplMID = a0MID * s0 - b1MID * tmplMID + cDenorm);
+low1 = (tmprMID = a0MID * s1 - b1MID * tmprMID + cDenorm);
 
-spl0 = (tmplLOW = a0LOW*low0 - b1LOW*tmplLOW + cDenorm);
-spl1 = (tmprLOW = a0LOW*low1 - b1LOW*tmprLOW + cDenorm);
+bL0 = (tmplLOW = a0LOW * low0 - b1LOW * tmplLOW + cDenorm);
+bL1 = (tmprLOW = a0LOW * low1 - b1LOW * tmprLOW + cDenorm);
 
-//this
-lowS0 = low0 - spl0;
-lowS1 = low1 - spl1;
+bLM0 = low0 - bL0;
+bLM1 = low1 - bL1;
 
 hi0 = s0 - low0;
 hi1 = s1 - low1;
 
-midS0 = (tmplHI = a0HI*hi0 - b1HI*tmplHI + cDenorm);
-midS1 = (tmprHI = a0HI*hi1 - b1HI*tmprHI + cDenorm);
+bHM0 = (tmplHI = a0HI * hi0 - b1HI * tmplHI + cDenorm);
+bHM1 = (tmprHI = a0HI * hi1 - b1HI * tmprHI + cDenorm);
 
-highS0 = hi0 - midS0;
-highS1 = hi1 - midS1;
+bH0 = hi0 - bHM0;
+bH1 = hi1 - bHM1;
 
-//OUTPUT
-//spl0 = (spl0*lVol + lowS0*lmVol + midS0*hmVol + highS0*hVol)*outVol;
-//spl1 = (spl1*lVol + lowS1*lmVol + midS1*hmVol + highS1*hVol)*outVol;
+// LOW transient detector (independent state)
+maxL  = max(abs(bL0), abs(bL1));
+env1L = sqrt(tmpEnv1L = a0Env1 * maxL - b1Env1 * tmpEnv1L + cDenorm);
+env2L = sqrt(tmpEnv2L = a0Env2 * maxL - b1Env2 * tmpEnv2L + cDenorm);
+env3L = sqrt(tmpEnv3L = a0Env3 * maxL - b1Env3 * tmpEnv3L + cDenorm);
+dL    = max(env1L, cDenorm);
+lowGain = clamp(exp(log(max(env2L / dL, 1)) * attackL) * exp(log(max(env3L / dL, 1)) * sustainL), 0.01, 16);
+dbL = log(lowGain) * cAmpDB;
+dbL > ui_bst_0 ? ui_bst_0 = dbL;
+dbL < ui_cut_0 ? ui_cut_0 = dbL;
 
-//LOW TD
-maxSplsL = max(abs(spl0),abs(spl1));
-env1L = sqrt(tmpEnv1 = a0Env1*maxSplsL - b1Env1*tmpEnv1);
-env2L = sqrt(tmpEnv2 = a0Env2*maxSplsL - b1Env2*tmpEnv2);
-env3L = sqrt(tmpEnv3 = a0Env3*maxSplsL - b1Env3*tmpEnv3);
+// LOW MID transient detector (independent state)
+maxLM  = max(abs(bLM0), abs(bLM1));
+env1LM = sqrt(tmpEnv1LM = a0Env1 * maxLM - b1Env1 * tmpEnv1LM + cDenorm);
+env2LM = sqrt(tmpEnv2LM = a0Env2 * maxLM - b1Env2 * tmpEnv2LM + cDenorm);
+env3LM = sqrt(tmpEnv3LM = a0Env3 * maxLM - b1Env3 * tmpEnv3LM + cDenorm);
+dLM    = max(env1LM, cDenorm);
+lowMidGain = clamp(exp(log(max(env2LM / dLM, 1)) * attackLM) * exp(log(max(env3LM / dLM, 1)) * sustainLM), 0.01, 16);
+dbLM = log(lowMidGain) * cAmpDB;
+dbLM > ui_bst_1 ? ui_bst_1 = dbLM;
+dbLM < ui_cut_1 ? ui_cut_1 = dbLM;
 
-lowGain = exp(log(max(env2L/env1L,1))*attackL) * exp( log( max(env3L/env1L,1))*sustainL); //gain
+// HIGH MID transient detector (independent state)
+maxHM  = max(abs(bHM0), abs(bHM1));
+env1HM = sqrt(tmpEnv1HM = a0Env1 * maxHM - b1Env1 * tmpEnv1HM + cDenorm);
+env2HM = sqrt(tmpEnv2HM = a0Env2 * maxHM - b1Env2 * tmpEnv2HM + cDenorm);
+env3HM = sqrt(tmpEnv3HM = a0Env3 * maxHM - b1Env3 * tmpEnv3HM + cDenorm);
+dHM    = max(env1HM, cDenorm);
+hiMidGain = clamp(exp(log(max(env2HM / dHM, 1)) * attackHM) * exp(log(max(env3HM / dHM, 1)) * sustainHM), 0.01, 16);
+dbHM = log(hiMidGain) * cAmpDB;
+dbHM > ui_bst_2 ? ui_bst_2 = dbHM;
+dbHM < ui_cut_2 ? ui_cut_2 = dbHM;
 
-grv = ((gfx_h/2)*(-log(lowGain)));
-grv < meterhLOW ? meterhLOW=grv : ( meterhLOW*=meter_decay;); // meterhLOW>1?meterhLOW=1; );
+// HIGH transient detector (independent state)
+maxH  = max(abs(bH0), abs(bH1));
+env1H = sqrt(tmpEnv1H = a0Env1 * maxH - b1Env1 * tmpEnv1H + cDenorm);
+env2H = sqrt(tmpEnv2H = a0Env2 * maxH - b1Env2 * tmpEnv2H + cDenorm);
+env3H = sqrt(tmpEnv3H = a0Env3 * maxH - b1Env3 * tmpEnv3H + cDenorm);
+dH    = max(env1H, cDenorm);
+highGain = clamp(exp(log(max(env2H / dH, 1)) * attackH) * exp(log(max(env3H / dH, 1)) * sustainH), 0.01, 16);
+dbH = log(highGain) * cAmpDB;
+dbH > ui_bst_3 ? ui_bst_3 = dbH;
+dbH < ui_cut_3 ? ui_cut_3 = dbH;
 
-//spl0 *= gain;
-//spl1 *= gain;
+// Sum bands & apply output gain
+spl0 = (bL0 * cur_lVol * lowGain + bLM0 * cur_lmVol * lowMidGain + bHM0 * cur_hmVol * hiMidGain + bH0 * cur_hVol * highGain) * cur_outVol;
+spl1 = (bL1 * cur_lVol * lowGain + bLM1 * cur_lmVol * lowMidGain + bHM1 * cur_hmVol * hiMidGain + bH1 * cur_hVol * highGain) * cur_outVol;
 
-//LOWMID TD
-maxSplsLM = max(abs(lowS0),abs(lowS1));
-env1LM = sqrt(tmpEnv1 = a0Env1*maxSplsLM - b1Env1*tmpEnv1);
-env2LM = sqrt(tmpEnv2 = a0Env2*maxSplsLM - b1Env2*tmpEnv2);
-env3LM = sqrt(tmpEnv3 = a0Env3*maxSplsLM - b1Env3*tmpEnv3);
+al = abs(spl0); ar = abs(spl1);
+al > ui_out_l ? ui_out_l = al;
+ar > ui_out_r ? ui_out_r = ar;
+(al > 1.0 || ar > 1.0) ? ui_clip = 1;
 
-lowMidGain = exp(log(max(env2LM/env1LM,1))*attackLM) * exp( log( max(env3LM/env1LM,1))*sustainLM); //gain
+// Feed IN/OUT FFT ring buffers (mono sum)
+buf_in_ring[fft_pos]  = 0.5 * (s0 + s1);
+buf_out_ring[fft_pos] = 0.5 * (spl0 + spl1);
+fft_pos = (fft_pos + 1) & FFT_MASK;
 
-//HIGH-MID TD
-maxSplsHM = max(abs(midS0),abs(midS1));
-env1HM = sqrt(tmpEnv1 = a0Env1*maxSplsHM - b1Env1*tmpEnv1);
-env2HM = sqrt(tmpEnv2 = a0Env2*maxSplsHM - b1Env2*tmpEnv2);
-env3HM = sqrt(tmpEnv3 = a0Env3*maxSplsHM - b1Env3*tmpEnv3);
+@gfx 760 400
+// Flat charcoal background (#141416, BGR)
+gfx_clear = 0x161414;
 
-hiMidGain = exp(log(max(env2HM/env1HM,1))*attackHM) * exp( log( max(env3HM/env1HM,1))*sustainHM); //gain
+sc = gfx_ext_retina > 0 ? gfx_ext_retina : 1;
+sc != last_sc ? (
+  gfx_setfont(1, "Arial", floor(14 * sc), 'b'); // Title
+  gfx_setfont(2, "Arial", floor(11 * sc), 'b'); // Small labels / buttons
+  gfx_setfont(3, "Arial", floor(15 * sc), 'b'); // Big values / Output readout
+  gfx_setfont(4, "Arial", floor(10 * sc), 0);   // Grid / fader readouts
+  last_sc = sc;
+);
 
-//HIGH TD
-maxSplsH = max(abs(highS0),abs(highS1));
-env1H = sqrt(tmpEnv1 = a0Env1*maxSplsH - b1Env1*tmpEnv1);
-env2H = sqrt(tmpEnv2 = a0Env2*maxSplsH - b1Env2*tmpEnv2);
-env3H = sqrt(tmpEnv3 = a0Env3*maxSplsH - b1Env3*tmpEnv3);
+// Frame-rate independent timing
+now = time_precise();
+dt  = clamp(now - prev_t, 0.001, 0.1);
+prev_t = now;
 
-highGain = exp(log(max(env2H/env1H,1))*attackH) * exp( log( max(env3H/env1H,1))*sustainH); //gain
+// Snapshot & reset audio peak accumulators
+m_dec = exp(-dt / 0.14);
 
+b0 = ui_bst_0; c0 = ui_cut_0; ui_bst_0 = 0; ui_cut_0 = 0;
+b1 = ui_bst_1; c1 = ui_cut_1; ui_bst_1 = 0; ui_cut_1 = 0;
+b2 = ui_bst_2; c2 = ui_cut_2; ui_bst_2 = 0; ui_cut_2 = 0;
+b3 = ui_bst_3; c3 = ui_cut_3; ui_bst_3 = 0; ui_cut_3 = 0;
 
-// OUTPUT
-spl0 = (spl0*lVol*lowGain + lowS0*lmVol*lowMidGain + midS0*hmVol*hiMidGain + highS0*hVol*highGain)*outVol;
-spl1 = (spl1*lVol*lowGain + lowS1*lmVol*lowMidGain + midS1*hmVol*hiMidGain + highS1*hVol*highGain)*outVol;
+b0 >= disp_bst_0 ? disp_bst_0 = b0 : disp_bst_0 *= m_dec;
+b1 >= disp_bst_1 ? disp_bst_1 = b1 : disp_bst_1 *= m_dec;
+b2 >= disp_bst_2 ? disp_bst_2 = b2 : disp_bst_2 *= m_dec;
+b3 >= disp_bst_3 ? disp_bst_3 = b3 : disp_bst_3 *= m_dec;
 
-@gfx 0 weedth
+c0 <= disp_cut_0 ? disp_cut_0 = c0 : disp_cut_0 *= m_dec;
+c1 <= disp_cut_1 ? disp_cut_1 = c1 : disp_cut_1 *= m_dec;
+c2 <= disp_cut_2 ? disp_cut_2 = c2 : disp_cut_2 *= m_dec;
+c3 <= disp_cut_3 ? disp_cut_3 = c3 : disp_cut_3 *= m_dec;
 
-// Middle line
-gfx_r=gfx_g=gfx_b=gfx_a = 0.5;
-gfx_line(0,gfx_h/2,gfx_w,gfx_h/2);
-// Vertical lines
-gfx_r=gfx_g=gfx_b=gfx_a = 1;
-gfx_line(0,0,0,gfx_h);
-gfx_line(gfl1,0,gfl1,gfx_h);
-gfx_line(gfl2,0,gfl2,gfx_h);
-gfx_line(gfl3,0,gfl3,gfx_h);
-gfx_line(gfx_w,0,gfx_w,gfx_h);
+// Peak holds for transient meters
+b0 >= hold_bst_0 || c0 <= hold_cut_0 ? (
+  b0 >= hold_bst_0 ? hold_bst_0 = b0;
+  c0 <= hold_cut_0 ? hold_cut_0 = c0;
+  hold_t_0 = now;
+) : (now - hold_t_0) > 0.9 ? (hold_bst_0 *= exp(-dt / 0.35); hold_cut_0 *= exp(-dt / 0.35););
 
-// Boxes freq
-gfx_r=gfx_g=gfx_b=gfx_a = 1;
-w_rect = 60; h_rect = 20;
+b1 >= hold_bst_1 || c1 <= hold_cut_1 ? (
+  b1 >= hold_bst_1 ? hold_bst_1 = b1;
+  c1 <= hold_cut_1 ? hold_cut_1 = c1;
+  hold_t_1 = now;
+) : (now - hold_t_1) > 0.9 ? (hold_bst_1 *= exp(-dt / 0.35); hold_cut_1 *= exp(-dt / 0.35););
 
-gfx_rect(gfl1-(w_rect/2) , 0 ,w_rect , h_rect);
-gfx_rect(gfl2-(w_rect/2) , 0 ,w_rect , h_rect);
-gfx_rect(gfl3-(w_rect/2) , 0 ,w_rect , h_rect);
+b2 >= hold_bst_2 || c2 <= hold_cut_2 ? (
+  b2 >= hold_bst_2 ? hold_bst_2 = b2;
+  c2 <= hold_cut_2 ? hold_cut_2 = c2;
+  hold_t_2 = now;
+) : (now - hold_t_2) > 0.9 ? (hold_bst_2 *= exp(-dt / 0.35); hold_cut_2 *= exp(-dt / 0.35););
 
-gfx_r=0.7; gfx_g=gfx_b=0.1;
-gfx_x=gfl1-(w_rect/2); gfx_y = 0;
-gfx_drawstr("F1",1|4, gfx_x+w_rect, gfx_y+h_rect);
+b3 >= hold_bst_3 || c3 <= hold_cut_3 ? (
+  b3 >= hold_bst_3 ? hold_bst_3 = b3;
+  c3 <= hold_cut_3 ? hold_cut_3 = c3;
+  hold_t_3 = now;
+) : (now - hold_t_3) > 0.9 ? (hold_bst_3 *= exp(-dt / 0.35); hold_cut_3 *= exp(-dt / 0.35););
 
-gfx_x=gfl2-(w_rect/2); gfx_y = 0;
-gfx_drawnumber(freqMID,0);
-gfx_drawstr(" Hz");
+// Output stereo meter (10-second max peak hold auto-reset)
+ol = lin_to_db(ui_out_l); or_db = lin_to_db(ui_out_r);
+ui_out_l = 0; ui_out_r = 0;
+ui_clip ? (clip_lat = 1; clip_t = now; ui_clip = 0;);
+clip_lat && (now - clip_t) > PEAK_HOLD_SEC ? clip_lat = 0;
 
-gfx_x=gfl3-(w_rect/2); gfx_y = 0;
-gfx_drawnumber(freqHI,0);
-gfx_drawstr(" Hz  ");
+m_fall = 32 * dt;
+ol    >= disp_out_l ? disp_out_l = ol    : disp_out_l = max(-48, disp_out_l - m_fall);
+or_db >= disp_out_r ? disp_out_r = or_db : disp_out_r = max(-48, disp_out_r - m_fall);
+ol    >= hold_out_l ? (hold_out_l = ol;    hold_out_lt = now;) : (now - hold_out_lt) > PEAK_HOLD_SEC ? (hold_out_l = disp_out_l; hold_out_lt = now;);
+or_db >= hold_out_r ? (hold_out_r = or_db; hold_out_rt = now;) : (now - hold_out_rt) > PEAK_HOLD_SEC ? (hold_out_r = disp_out_r; hold_out_rt = now;);
 
-// Boxes detumadre
-w_rect = 30; h_rect = 10;
-gfx_r=gfx_g=gfx_b=gfx_a = 1;
-xx =(gfl1/2)-(w_rect/2);
-yy =(gfx_h/2)-(h_rect/2);
-gfx_rect(xx, yy,w_rect , h_rect);
-xx = gfl1 + ((gfl2-gfl1)/2)-(w_rect/2);
-yy =(gfx_h/2)-(h_rect/2);
-gfx_rect(xx, yy,w_rect , h_rect);
-xx =gfl2 + ((gfl3-gfl2)/2)-(w_rect/2);
-yy =(gfx_h/2)-(h_rect/2);
-gfx_rect(xx, yy,w_rect , h_rect);
-xx =gfl3 + ((gfx_w-gfl3)/2)-(w_rect/2);
-yy =(gfx_h/2)-(h_rect/2);
-gfx_rect(xx, yy,w_rect , h_rect);
+// Compute & smooth IN / OUT FFT magnitudes
+spec_att = 1 - exp(-dt / 0.04);
+spec_rel = 1 - exp(-dt / 0.16);
+rp = fft_pos;
+i = 0;
+loop(FFT_N,
+  w_i = buf_win[i];
+  buf_fft_in[i * 2]      = buf_in_ring[rp]  * w_i;
+  buf_fft_in[i * 2 + 1]  = 0;
+  buf_fft_out[i * 2]     = buf_out_ring[rp] * w_i;
+  buf_fft_out[i * 2 + 1] = 0;
+  rp = (rp + 1) & FFT_MASK;
+  i += 1;
+);
+fft(buf_fft_in, FFT_N);
+fft_permute(buf_fft_in, FFT_N);
+fft(buf_fft_out, FFT_N);
+fft_permute(buf_fft_out, FFT_N);
 
-// Meters
+i = 1;
+loop(HALF_N - 1,
+  re_i = buf_fft_in[i * 2];  im_i = buf_fft_in[i * 2 + 1];
+  mag_i = sqrt(re_i * re_i + im_i * im_i) * FFT_NORM;
+  db_i = mag_i <= cDenorm ? -96 : max(-96, log(mag_i) * cAmpDB);
+  prev_i = buf_mag_in[i];
+  buf_mag_in[i] = prev_i + (db_i > prev_i ? spec_att : spec_rel) * (db_i - prev_i);
 
-meterhLOW *= exp(1/30);
+  re_o = buf_fft_out[i * 2]; im_o = buf_fft_out[i * 2 + 1];
+  mag_o = sqrt(re_o * re_o + im_o * im_o) * FFT_NORM;
+  db_o = mag_o <= cDenorm ? -96 : max(-96, log(mag_o) * cAmpDB);
+  prev_o = buf_mag_out[i];
+  buf_mag_out[i] = prev_o + (db_o > prev_o ? spec_att : spec_rel) * (db_o - prev_o);
 
+  i += 1;
+);
 
-meterw = 40; 
-gfx_r=1; gfx_g=gfx_b=0; gfx_a = 0.5;
+// Mouse edges
+mouse_down      = (mouse_cap & 1) != 0;
+mouse_just_down = mouse_down && ((last_cap & 1) == 0);
+mouse_just_up   = (!mouse_down) && ((last_cap & 1) != 0);
+shift_held      = (mouse_cap & 8) != 0;
+mouse_just_up ? drag_kind = 0;
 
-gfx_x =(gfl1/2)-(meterw/2);
-gfx_y =(gfx_h/2);
-meterLOW= ((gfx_h/2)*(1-lowGain));
-//meterhLOW = ((gfx_h/2)*(-log(lowGain)));
-gfx_rectto(gfx_x + meterw ,gfx_y + meterhLOW);
+// Layout geometry
+pad = 16 * sc;
+mw  = max(120, gfx_w - 2 * pad);
 
-gfx_x = gfl1 + ((gfl2-gfl1)/2)-(meterw/2);
-gfx_y =(gfx_h/2);
-meterh=(gfx_h/2)*(1-lowMidGain); 
-gfx_rectto(gfx_x + meterw ,gfx_y + meterh);
+// 1. Header bar
+hdr_y = 8 * sc;
+hdr_h = 26 * sc;
 
-gfx_x = gfl2 + ((gfl3-gfl2)/2)-(meterw/2);
-gfx_y =(gfx_h/2);
-meterh=(gfx_h/2)*(1-hiMidGain);
-gfx_rectto(gfx_x + meterw ,gfx_y + meterh);
+gfx_setfont(1);
+set_hex(0xE8E8EC, 1);
+gfx_x = pad; gfx_y = hdr_y;
+gfx_drawstr("MULTIBAND TRANSIENT SHAPER", 4, gfx_w * 0.65, hdr_y + hdr_h);
 
-gfx_x = gfl3 + ((gfx_w-gfl3)/2)-(meterw/2);
-gfx_y =(gfx_h/2);
-meterh=(gfx_h/2)*(1 - highGain);
-gfx_rectto(gfx_x + meterw ,gfx_y + meterh);
+// RESET link (resets all gains/attack/sustain to 0)
+rst_w = 48 * sc;
+rst_x = gfx_w - pad - rst_w;
+hov_rst = point_in_rect(mouse_x, mouse_y, rst_x, hdr_y, rst_w, hdr_h);
+mouse_just_down && hov_rst ? (
+  set_slider_val(1,0); set_slider_val(2,0); set_slider_val(3,0);
+  set_slider_val(5,0); set_slider_val(6,0); set_slider_val(7,0);
+  set_slider_val(9,0); set_slider_val(10,0); set_slider_val(11,0);
+  set_slider_val(13,0); set_slider_val(14,0); set_slider_val(15,0);
+  set_slider_val(16,0);
+);
+gfx_setfont(2);
+set_hex(hov_rst ? 0xD97A4A : 0x767680, 1);
+gfx_x = rst_x; gfx_y = hdr_y;
+gfx_drawstr("RESET", 2 | 4, rst_x + rst_w, hdr_y + hdr_h);
 
-/* TO DO
-- Log meters?
-- Aggiustare display asse frequenze (log ma troppo)
-- Decay meters
-- Display labes frequenze bene
-- Feed back visivo per gain
-- Display clipping led / output gain tot
-*/
+// Clickable CLIP dot
+clip_lbl_w = 34 * sc;
+clip_x = rst_x - 16 * sc - clip_lbl_w;
+dot_s = max(6, 7 * sc);
+dot_x = clip_x - 6 * sc - dot_s;
+dot_y = hdr_y + (hdr_h - dot_s) * 0.5;
+hov_clip = point_in_rect(mouse_x, mouse_y, dot_x - 4 * sc, hdr_y, clip_lbl_w + dot_s + 14 * sc, hdr_h);
+mouse_just_down && hov_clip ? (clip_lat = 0; hold_out_l = -48; hold_out_r = -48;);
 
+set_hex(clip_lat ? 0xD94141 : 0x2B2B30, 1);
+gfx_rect(dot_x, dot_y, dot_s, dot_s);
+gfx_setfont(2);
+set_hex(clip_lat ? 0xF0F0F4 : (hov_clip ? 0xD8D8DE : 0x6A6A74), 1);
+gfx_x = clip_x; gfx_y = hdr_y;
+gfx_drawstr("CLIP", 4, clip_x + clip_lbl_w, hdr_y + hdr_h);
 
+sep1_y = hdr_y + hdr_h + 3 * sc;
+set_hex(0x26262B, 1);
+gfx_rect(pad, sep1_y, mw, 1);
 
+// 2. Main Interactive Plot + Output Meter
+out_col_w = max(80 * sc, 94 * sc);
+plot_gap  = 14 * sc;
+plot_x = pad;
+plot_y = sep1_y + 10 * sc;
+plot_w = max(140, mw - out_col_w - plot_gap);
 
+ctrl_h = max(124 * sc, 134 * sc);
+ctrl_y = gfx_h - pad - ctrl_h;
+plot_h = max(90 * sc, ctrl_y - plot_y - 12 * sc);
+mid_y  = plot_y + plot_h * 0.5;
 
+// Plot background
+set_hex(0x0D0D0F, 1);
+gfx_rect(plot_x, plot_y, plot_w, plot_h);
 
+// Transparent dual IN / OUT spectrum analyzer
+draw_spectrum_layer(buf_mag_in,  plot_x, plot_y, plot_w, plot_h, 0x7A8496, 0.10, 0.34, sc);
+draw_spectrum_layer(buf_mag_out, plot_x, plot_y, plot_w, plot_h, 0xD97A4A, 0.14, 0.62, sc);
 
+// Subtle IN/OUT legend in top-right of plot
+gfx_setfont(4);
+set_hex(0x7A8496, 0.75);
+gfx_x = plot_x + plot_w - 64 * sc; gfx_y = plot_y + 4 * sc;
+gfx_drawstr("IN", 2, plot_x + plot_w - 38 * sc, plot_y + 16 * sc);
+set_hex(0xD97A4A, 0.85);
+gfx_x = plot_x + plot_w - 34 * sc; gfx_y = plot_y + 4 * sc;
+gfx_drawstr("OUT", 2, plot_x + plot_w - 6 * sc, plot_y + 16 * sc);
 
+// Horizontal dB grid (+24 .. -24 dB)
+gfx_setfont(4);
+i = 0;
+loop(5,
+  gdb = (i == 0 ? 18 : i == 1 ? 12 : i == 2 ? 0 : i == 3 ? -12 : -18);
+  gy = plot_y + plot_h * (0.5 - gdb / 48);
+  gdb == 0 ? set_hex(0x3A3A44, 1) : set_hex(0x1E1E24, 1);
+  gfx_rect(plot_x, gy, plot_w, 1);
+  gdb > 0 ? sprintf(#gs, "+%d", gdb) : sprintf(#gs, "%d", gdb);
+  set_hex(gdb == 0 ? 0x82828E : 0x52525C, 1);
+  gfx_x = plot_x + 4 * sc; gfx_y = gy - 12 * sc;
+  gfx_drawstr(#gs, 0, plot_x + 34 * sc, gy);
+  i += 1;
+);
 
+// Vertical frequency grid lines (exact 3-decade log: 20 Hz .. 20 kHz)
+i = 0;
+loop(8,
+  gf = (i == 0 ? 50 : i == 1 ? 100 : i == 2 ? 200 : i == 3 ? 500 : i == 4 ? 1000 : i == 5 ? 2000 : i == 6 ? 5000 : 10000);
+  gx = plot_x + plot_w * freq_to_norm(gf);
+  set_hex(0x1C1C22, 1);
+  gfx_rect(gx, plot_y, 1, plot_h);
+  gf >= 1000 ? sprintf(#fs, "%dk", gf / 1000) : sprintf(#fs, "%d", gf);
+  set_hex(0x52525C, 1);
+  gfx_x = gx - 16 * sc; gfx_y = plot_y + plot_h - 14 * sc;
+  gfx_drawstr(#fs, 1, gx + 16 * sc, plot_y + plot_h - 2 * sc);
+  i += 1;
+);
 
+// Dynamic crossover pixel coordinates
+cx1 = plot_x + plot_w * freq_to_norm(freqLOW);
+cx2 = plot_x + plot_w * freq_to_norm(freqMID);
+cx3 = plot_x + plot_w * freq_to_norm(freqHI);
+
+// Band boundaries & transient meters
+i = 0;
+loop(4,
+  bx0 = (i == 0 ? plot_x : i == 1 ? cx1 : i == 2 ? cx2 : cx3);
+  bx1 = (i == 0 ? cx1 : i == 1 ? cx2 : i == 2 ? cx3 : plot_x + plot_w);
+  bw_i = max(4, bx1 - bx0);
+  bcx  = bx0 + bw_i * 0.5;
+
+  bgain = (i == 0 ? slider1 : i == 1 ? slider5 : i == 2 ? slider9 : slider13);
+  bst   = (i == 0 ? disp_bst_0 : i == 1 ? disp_bst_1 : i == 2 ? disp_bst_2 : disp_bst_3);
+  cut   = (i == 0 ? disp_cut_0 : i == 1 ? disp_cut_1 : i == 2 ? disp_cut_2 : disp_cut_3);
+  hbst  = (i == 0 ? hold_bst_0 : i == 1 ? hold_bst_1 : i == 2 ? hold_bst_2 : hold_bst_3);
+  hcut  = (i == 0 ? hold_cut_0 : i == 1 ? hold_cut_1 : i == 2 ? hold_cut_2 : hold_cut_3);
+
+  // Subtle band transient gain bar centered at 0 dB
+  m_w = max(8 * sc, min(34 * sc, bw_i * 0.42));
+  bst_h = clamp(bst / 24, 0, 1) * (plot_h * 0.5);
+  bst_h > 0.5 ? (
+    set_hex(0xD97A4A, 0.42);
+    gfx_rect(bcx - m_w * 0.5, mid_y - bst_h, m_w, bst_h);
+  );
+  cut_h = clamp(-cut / 24, 0, 1) * (plot_h * 0.5);
+  cut_h > 0.5 ? (
+    set_hex(0x6C8EB5, 0.42);
+    gfx_rect(bcx - m_w * 0.5, mid_y, m_w, cut_h);
+  );
+
+  // Peak hold ticks on transient meter
+  hbst > 0.2 ? (
+    hy = mid_y - clamp(hbst / 24, 0, 1) * (plot_h * 0.5);
+    set_hex(0xD97A4A, 0.9);
+    gfx_rect(bcx - m_w * 0.5, hy, m_w, max(1, 1.5 * sc));
+  );
+  hcut < -0.2 ? (
+    hy = mid_y + clamp(-hcut / 24, 0, 1) * (plot_h * 0.5);
+    set_hex(0x6C8EB5, 0.9);
+    gfx_rect(bcx - m_w * 0.5, hy, m_w, max(1, 1.5 * sc));
+  );
+
+  // Band gain horizontal shelf line + handle
+  gy_b = plot_y + plot_h * (0.5 - bgain / 48);
+  hov_g = point_in_rect(mouse_x, mouse_y, bx0 + 4 * sc, gy_b - 10 * sc, max(6, bw_i - 8 * sc), 20 * sc);
+  act_g = (drag_kind == 2 && drag_id == i);
+
+  // Don't start band gain drag if hovering directly on a crossover line
+  near_xo = (abs(mouse_x - cx1) < 7 * sc) || (abs(mouse_x - cx2) < 7 * sc) || (abs(mouse_x - cx3) < 7 * sc);
+  mouse_just_down && hov_g && !near_xo ? (
+    (now - last_click_t) < 0.32 && last_click_k == 2 && last_click_id == i ? (
+      set_slider_val(i * 4 + 1, 0);
+      drag_kind = 0; last_click_k = 0;
+    ) : (
+      drag_kind = 2; drag_id = i;
+      drag_start_y = mouse_y; drag_start_v = bgain;
+      last_click_t = now; last_click_k = 2; last_click_id = i;
+    );
+  );
+
+  set_hex(act_g ? 0xD97A4A : (hov_g && !near_xo ? 0xF0F0F4 : 0xB8B8C2), act_g ? 1 : 0.72);
+  gfx_rect(bx0 + 1, gy_b, max(2, bw_i - 2), act_g ? 2 : 1.5);
+
+  // Small crisp gain handle in center of band
+  hw = min(40 * sc, max(20 * sc, bw_i * 0.5));
+  hh = 14 * sc;
+  set_hex(act_g ? 0xD97A4A : 0x1E1E24, 0.95);
+  gfx_rect(bcx - hw * 0.5, gy_b - hh * 0.5, hw, hh);
+  set_hex(act_g ? 0xF0F0F4 : 0x45454F, 1);
+  gfx_rect(bcx - hw * 0.5, gy_b - hh * 0.5, hw, 1);
+  gfx_rect(bcx - hw * 0.5, gy_b + hh * 0.5 - 1, hw, 1);
+  gfx_rect(bcx - hw * 0.5, gy_b - hh * 0.5, 1, hh);
+  gfx_rect(bcx + hw * 0.5 - 1, gy_b - hh * 0.5, 1, hh);
+
+  bgain > 0 ? sprintf(#g_b, "+%.0f", bgain) : sprintf(#g_b, "%.0f", bgain);
+  gfx_setfont(4);
+  set_hex(act_g ? 0x141416 : 0xE8E8EC, 1);
+  gfx_x = bcx - hw * 0.5; gfx_y = gy_b - hh * 0.5;
+  gfx_drawstr(#g_b, 1 | 4, bcx + hw * 0.5, gy_b + hh * 0.5);
+
+  // Band title at top of band (only if wide enough)
+  bw_i > 42 * sc ? (
+    gfx_setfont(4);
+    set_hex(0x666672, 1);
+    gfx_x = bx0; gfx_y = plot_y + 24 * sc;
+    i == 0 ? gfx_drawstr("LOW", 1, bx1, plot_y + 36 * sc) :
+    i == 1 ? gfx_drawstr("LOW MID", 1, bx1, plot_y + 36 * sc) :
+    i == 2 ? gfx_drawstr("HIGH MID", 1, bx1, plot_y + 36 * sc) :
+             gfx_drawstr("HIGH", 1, bx1, plot_y + 36 * sc);
+  );
+
+  i += 1;
+);
+
+// Crossover vertical lines + draggable frequency badges (with anti-overlap stagger)
+i = 0;
+prev_lbl_r = -1000;
+prev_row = 0;
+loop(3,
+  xid = i + 1;
+  cpx = (i == 0 ? cx1 : i == 1 ? cx2 : cx3);
+  cf  = (i == 0 ? freqLOW : i == 1 ? freqMID : freqHI);
+  sl_id = xid * 4; // slider4, slider8, slider12
+
+  hov_x = point_in_rect(mouse_x, mouse_y, cpx - 6 * sc, plot_y, 12 * sc, plot_h);
+  act_x = (drag_kind == 1 && drag_id == xid);
+  mouse_just_down && hov_x ? (
+    (now - last_click_t) < 0.32 && last_click_k == 1 && last_click_id == xid ? (
+      def_f = (xid == 1 ? 200 : xid == 2 ? 2000 : 5000);
+      set_slider_val(sl_id, def_f);
+      drag_kind = 0; last_click_k = 0;
+    ) : (
+      drag_kind = 1; drag_id = xid;
+      last_click_t = now; last_click_k = 1; last_click_id = xid;
+    );
+  );
+
+  set_hex(act_x || hov_x ? 0xD97A4A : 0x4E4E5A, 1);
+  gfx_rect(cpx, plot_y, act_x || hov_x ? 2 : 1, plot_h);
+
+  // Badge label (stagger vertically if close to previous badge)
+  cf >= 1000 ? sprintf(#fl, "%.2fk", cf / 1000) : sprintf(#fl, "%.0f", cf);
+  lb_w = 44 * sc;
+  lb_h = 16 * sc;
+  lb_x = clamp(cpx - lb_w * 0.5, plot_x + 2, plot_x + plot_w - lb_w - 2);
+  lb_y = plot_y + 4 * sc;
+  (lb_x < prev_lbl_r + 2 * sc && prev_row == 0) ? (lb_y += lb_h + 2 * sc; prev_row = 1;) : (prev_row = 0;);
+  prev_lbl_r = lb_x + lb_w;
+
+  set_hex(act_x ? 0xD97A4A : 0x202026, 1);
+  gfx_rect(lb_x, lb_y, lb_w, lb_h);
+  set_hex(act_x || hov_x ? 0xD97A4A : 0x3A3A44, 1);
+  gfx_rect(lb_x, lb_y, lb_w, 1);
+  gfx_rect(lb_x, lb_y + lb_h - 1, lb_w, 1);
+  gfx_rect(lb_x, lb_y, 1, lb_h);
+  gfx_rect(lb_x + lb_w - 1, lb_y, 1, lb_h);
+
+  gfx_setfont(4);
+  set_hex(act_x ? 0x141416 : 0xE8E8EC, 1);
+  gfx_x = lb_x; gfx_y = lb_y;
+  gfx_drawstr(#fl, 1 | 4, lb_x + lb_w, lb_y + lb_h);
+
+  i += 1;
+);
+
+// Plot outer border
+set_hex(0x2B2B31, 1);
+gfx_rect(plot_x, plot_y, plot_w, 1);
+gfx_rect(plot_x, plot_y + plot_h - 1, plot_w, 1);
+gfx_rect(plot_x, plot_y, 1, plot_h);
+gfx_rect(plot_x + plot_w - 1, plot_y, 1, plot_h);
+
+// Output stereo vertical meter (right side of plot)
+out_x = plot_x + plot_w + plot_gap;
+m_pair_w = 24 * sc;
+m_bar_w  = 9 * sc;
+m_cx = out_x + (out_col_w - m_pair_w) * 0.5;
+m_top = plot_y + 16 * sc;
+m_h   = max(40, plot_h - 32 * sc);
+
+gfx_setfont(2);
+set_hex(0x7E7E8A, 1);
+gfx_x = out_x; gfx_y = plot_y;
+gfx_drawstr("OUT", 1 | 4, out_x + out_col_w, plot_y + 14 * sc);
+
+draw_vert_out_bar(m_cx,                    m_top, m_bar_w, m_h, disp_out_l, hold_out_l, sc);
+draw_vert_out_bar(m_cx + m_bar_w + 6 * sc, m_top, m_bar_w, m_h, disp_out_r, hold_out_r, sc);
+
+pk_o = max(hold_out_l, hold_out_r);
+pk_o <= -47.5 ? strcpy(#opk, "-inf") : (pk_o > 0 ? sprintf(#opk, "+%.1f", pk_o) : sprintf(#opk, "%.1f", pk_o));
+gfx_setfont(4);
+set_hex(pk_o > 0 ? 0xD94141 : 0x82828E, 1);
+gfx_x = out_x; gfx_y = plot_y + plot_h - 14 * sc;
+gfx_drawstr(#opk, 1 | 4, out_x + out_col_w, plot_y + plot_h);
+
+// Divider between plot and bottom control strip
+set_hex(0x26262B, 1);
+gfx_rect(pad, ctrl_y - 6 * sc, mw, 1);
+
+// 3. Bottom Control Strip: 4 band columns + OUTPUT column
+band_area_w = plot_w;
+cw = band_area_w / 4;
+col_hdr_h = 18 * sc;
+fdr_h = max(30 * sc, (ctrl_h - col_hdr_h - 6 * sc) / 3);
+
+// Handle plot drags first
+mouse_down && drag_kind == 1 ? (
+  nf = clamp((mouse_x - plot_x) / plot_w, 0, 1);
+  set_slider_val(drag_id * 4, norm_to_freq(nf));
+) : mouse_down && drag_kind == 2 ? (
+  dy = (drag_start_y - mouse_y) / (shift_held ? 400 * sc : max(40, plot_h / 2));
+  set_slider_val(drag_id * 4 + 1, drag_start_v + dy * 24);
+);
+
+// Draw 4 band columns (GAIN, ATTACK, SUSTAIN)
+b = 0;
+loop(4,
+  bx = pad + b * cw;
+
+  // Band header + x2 range toggle
+  x2_sid = 17 + b;
+  x2_on  = get_slider_val(x2_sid);
+  x2_w   = 26 * sc;
+  x2_h   = 14 * sc;
+  x2_x   = bx + cw - x2_w - 6 * sc;
+  x2_y   = ctrl_y + (col_hdr_h - x2_h) * 0.5;
+  hov_x2 = point_in_rect(mouse_x, mouse_y, x2_x, x2_y, x2_w, x2_h);
+  mouse_just_down && hov_x2 ? set_slider_val(x2_sid, !x2_on);
+
+  gfx_setfont(2);
+  set_hex(0x9E9EA8, 1);
+  gfx_x = bx + 6 * sc; gfx_y = ctrl_y;
+  b == 0 ? gfx_drawstr("LOW", 4, x2_x - 2 * sc, ctrl_y + col_hdr_h) :
+  b == 1 ? gfx_drawstr("LOW MID", 4, x2_x - 2 * sc, ctrl_y + col_hdr_h) :
+  b == 2 ? gfx_drawstr("HIGH MID", 4, x2_x - 2 * sc, ctrl_y + col_hdr_h) :
+           gfx_drawstr("HIGH", 4, x2_x - 2 * sc, ctrl_y + col_hdr_h);
+
+  // Minimal x2 toggle button
+  x2_on ? set_hex(0xD97A4A, 0.22) : (hov_x2 ? set_hex(0x25252C, 1) : set_hex(0x18181D, 1));
+  gfx_rect(x2_x, x2_y, x2_w, x2_h);
+  set_hex(x2_on ? 0xD97A4A : (hov_x2 ? 0x5E5E68 : 0x32323A), 1);
+  gfx_rect(x2_x, x2_y, x2_w, 1);
+  gfx_rect(x2_x, x2_y + x2_h - 1, x2_w, 1);
+  gfx_rect(x2_x, x2_y, 1, x2_h);
+  gfx_rect(x2_x + x2_w - 1, x2_y, 1, x2_h);
+  gfx_setfont(4);
+  set_hex(x2_on ? 0xD97A4A : (hov_x2 ? 0xD8D8DE : 0x767680), 1);
+  gfx_x = x2_x; gfx_y = x2_y;
+  gfx_drawstr("x2", 1 | 4, x2_x + x2_w, x2_y + x2_h);
+
+  // 3 parameters per band
+  rng_mul = x2_on ? 2 : 1;
+  p = 0;
+  loop(3,
+    sid = b * 4 + p + 1;
+    val = get_slider_val(sid);
+    fy = ctrl_y + col_hdr_h + p * fdr_h;
+    f_track_top = fy + fdr_h - 14 * sc;
+
+    hov = point_in_rect(mouse_x, mouse_y, bx, fy, cw, fdr_h);
+    act = ((drag_kind == 3 || drag_kind == 4) && drag_id == sid);
+
+    mouse_just_down && hov ? (
+      (now - last_click_t) < 0.32 && last_click_k == 3 && last_click_id == sid ? (
+        set_slider_val(sid, 0);
+        drag_kind = 0; last_click_k = 0;
+      ) : (
+        drag_kind = (mouse_y >= f_track_top) ? 3 : 4;
+        drag_id = sid;
+        drag_start_y = mouse_y; drag_start_v = val;
+        last_click_t = now; last_click_k = 3; last_click_id = sid;
+      );
+    );
+
+    hov && mouse_wheel != 0 ? (
+      wdir = mouse_wheel > 0 ? 1 : -1;
+      mouse_wheel = 0;
+      p == 0 ? set_slider_val(sid, val + wdir * (shift_held ? 1 : 2)) :
+               set_slider_val(sid, val + wdir * (shift_held ? 1 : 5));
+    );
+
+    p == 0 ? (
+      val > 0 ? sprintf(#vs, "+%.0f dB", val) : sprintf(#vs, "%.0f dB", val);
+      draw_bipolar_fader(bx, fy, cw, fdr_h, "GAIN", #vs, (val + 24) / 48, hov, act, sc);
+    ) : p == 1 ? (
+      disp_p = val * rng_mul;
+      disp_p > 0 ? sprintf(#vs, "+%.0f%%", disp_p) : sprintf(#vs, "%.0f%%", disp_p);
+      draw_bipolar_fader(bx, fy, cw, fdr_h, "ATTACK", #vs, (val + 100) / 200, hov, act, sc);
+    ) : (
+      disp_p = val * rng_mul;
+      disp_p > 0 ? sprintf(#vs, "+%.0f%%", disp_p) : sprintf(#vs, "%.0f%%", disp_p);
+      draw_bipolar_fader(bx, fy, cw, fdr_h, "SUSTAIN", #vs, (val + 100) / 200, hov, act, sc);
+    );
+
+    p += 1;
+  );
+
+  // Subtle vertical hairline between columns
+  b > 0 ? (
+    set_hex(0x26262B, 1);
+    gfx_rect(bx, ctrl_y + 2 * sc, 1, ctrl_h - 6 * sc);
+  );
+
+  b += 1;
+);
+
+// Output gain column (right side — big readout + crisp fader aligned to bottom row)
+set_hex(0x26262B, 1);
+gfx_rect(out_x - plot_gap * 0.5, ctrl_y + 2 * sc, 1, ctrl_h - 6 * sc);
+
+gfx_setfont(2);
+set_hex(0x9E9EA8, 1);
+gfx_x = out_x; gfx_y = ctrl_y;
+gfx_drawstr("OUTPUT", 1 | 4, out_x + out_col_w, ctrl_y + col_hdr_h);
+
+oy = ctrl_y + col_hdr_h;
+oh = fdr_h * 3;
+hov_o = point_in_rect(mouse_x, mouse_y, out_x, oy, out_col_w, oh);
+act_o = ((drag_kind == 3 || drag_kind == 4) && drag_id == 16);
+
+o_track_top = oy + oh - 16 * sc;
+mouse_just_down && hov_o ? (
+  (now - last_click_t) < 0.32 && last_click_k == 3 && last_click_id == 16 ? (
+    set_slider_val(16, 0);
+    drag_kind = 0; last_click_k = 0;
+  ) : (
+    drag_kind = (mouse_y >= o_track_top) ? 3 : 4;
+    drag_id = 16;
+    drag_start_y = mouse_y; drag_start_v = slider16;
+    last_click_t = now; last_click_k = 3; last_click_id = 16;
+  );
+);
+
+hov_o && mouse_wheel != 0 ? (
+  set_slider_val(16, slider16 + (mouse_wheel > 0 ? 1 : -1) * (shift_held ? 1 : 2));
+  mouse_wheel = 0;
+);
+
+act_o ? (
+  set_hex(0x202024, 1);
+  gfx_rect(out_x, oy, out_col_w, oh);
+) : hov_o ? (
+  set_hex(0x1B1B1F, 1);
+  gfx_rect(out_x, oy, out_col_w, oh);
+);
+
+slider16 > 0 ? sprintf(#ov, "+%.0f dB", slider16) : sprintf(#ov, "%.0f dB", slider16);
+gfx_setfont(3);
+set_hex(act_o ? 0xD97A4A : 0xF0F0F4, 1);
+gfx_x = out_x; gfx_y = oy + 8 * sc;
+gfx_drawstr(#ov, 1 | 4, out_x + out_col_w, oy + oh - 22 * sc);
+
+// Output horizontal fader track (aligned with Sustain fader)
+oflx = out_x + 6 * sc;
+oflw = max(12, out_col_w - 12 * sc);
+oflh = max(7, 8 * sc);
+ofly = oy + oh - oflh - 3 * sc;
+set_hex(0x0D0D0F, 1);
+gfx_rect(oflx, ofly, oflw, oflh);
+set_hex(act_o ? 0x45454F : 0x2B2B31, 1);
+gfx_rect(oflx, ofly, oflw, 1);
+gfx_rect(oflx, ofly + oflh - 1, oflw, 1);
+gfx_rect(oflx, ofly, 1, oflh);
+gfx_rect(oflx + oflw - 1, ofly, 1, oflh);
+omid = oflx + oflw * 0.5;
+otx  = oflx + oflw * clamp((slider16 + 24) / 48, 0, 1);
+set_hex(0xD97A4A, act_o ? 1 : 0.85);
+abs(otx - omid) > 0.5 ? gfx_rect(min(omid, otx), ofly + 1, abs(otx - omid), oflh - 2);
+set_hex(0x666672, 1);
+gfx_rect(omid, ofly - 2 * sc, max(1, 1 * sc), oflh + 4 * sc);
+set_hex(0xF0F0F4, act_o ? 1 : 0.92);
+gfx_rect(otx - 1.5 * sc, ofly - 2 * sc, max(3, 3 * sc), oflh + 4 * sc);
+
+// Apply active fader drags
+mouse_down && drag_kind == 3 ? (
+  drag_id == 16 ? (
+    fn = clamp((mouse_x - (out_x + 6 * sc)) / max(12, out_col_w - 12 * sc), 0, 1);
+    set_slider_val(16, -24 + fn * 48);
+  ) : (
+    fb = floor((drag_id - 1) / 4);
+    fp = (drag_id - 1) % 4;
+    flx = pad + fb * cw + 6 * sc;
+    flw = max(12, cw - 12 * sc);
+    fn = clamp((mouse_x - flx) / flw, 0, 1);
+    fp == 0 ? set_slider_val(drag_id, -24 + fn * 48) : set_slider_val(drag_id, -100 + fn * 200);
+  );
+) : mouse_down && drag_kind == 4 ? (
+  dy = (drag_start_y - mouse_y) / (shift_held ? 480 * sc : 130 * sc);
+  drag_id == 16 ? set_slider_val(16, drag_start_v + dy * 48) : (
+    fp = (drag_id - 1) % 4;
+    fp == 0 ? set_slider_val(drag_id, drag_start_v + dy * 48) : set_slider_val(drag_id, drag_start_v + dy * 200);
+  );
+);
+
+last_cap = mouse_cap;

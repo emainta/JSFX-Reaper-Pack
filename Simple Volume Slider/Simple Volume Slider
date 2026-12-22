@@ -8,26 +8,416 @@
 //STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 //THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE
 
-
 desc:Simple Volume Slider
-// Simple Volume Slider - Hello World
-slider1:0<-60,12,0.1>Volume (dB)
+// Simple Volume Slider - Hello World (v 1.1.0)
+// Release notes v 1.1.0
+// - Added 5 ms gain smoothing to prevent zipper noise and true mute at -60 dB
+// - Hidden stock REAPER slider (still fully automatable)
+// - Added minimal flat dark HiDPI GUI with stereo peak/RMS meters, clip indicator, peak hold, and compact mode
+
+slider1:0<-60,12,0.1>-Volume (dB)
 
 in_pin:Left Input
 in_pin:Right Input
 out_pin:Left Output
 out_pin:Right Output
 
-
 @init
-AMP_dB = 8.68588963806504;
+ext_noinit = 1;
+gfx_ext_retina = 1;
+
+cDenorm = 10^-30;
+AMP_dB  = 8.6858896380650365530225783783321; // 20 / ln(10)
+smooth_coef = exp(-1 / (0.005 * srate));     // 5 ms gain ramp
+
+target_vol = slider1 <= -60 ? 0 : exp(slider1 / AMP_dB);
+cur_vol    = target_vol;
+
+// Shared @sample -> @gfx accumulators
+ui_pk_l  = 0;
+ui_pk_r  = 0;
+ui_sq_l  = 0;
+ui_sq_r  = 0;
+ui_cnt   = 0;
+ui_clip  = 0;
+
+// Smoothed display state
+disp_pk_l  = -60;
+disp_pk_r  = -60;
+disp_rms_l = -60;
+disp_rms_r = -60;
+hold_l     = -60;
+hold_r     = -60;
+hold_l_t   = 0;
+hold_r_t   = 0;
+max_pk_db  = -96;
+clip_lat   = 0;
+
+// UI state
+prev_t       = time_precise();
+last_cap     = 0;
+last_sc      = 0;
+drag_mode    = 0; // 0=none, 1=horiz fader, 2=vert readout
+drag_start_y = 0;
+drag_start_v = 0;
+last_click_t = 0;
+
+function clamp(v, lo, hi) (
+  min(hi, max(lo, v));
+);
+
+function lin_to_db(x) (
+  x <= cDenorm ? -96 : max(-96, log(x) * AMP_dB);
+);
+
+function set_hex(rgb, a) (
+  gfx_r = ((rgb >> 16) & 255) / 255;
+  gfx_g = ((rgb >> 8)  & 255) / 255;
+  gfx_b = ( rgb        & 255) / 255;
+  gfx_a = a;
+);
+
+function point_in_rect(px, py, x, y, w, h) (
+  px >= x && px <= (x + w) && py >= y && py <= (y + h);
+);
+
+function update_dsp() (
+  target_vol = slider1 <= -60 ? 0 : exp(slider1 / AMP_dB);
+);
+
+function set_vol(new_db) (
+  slider1 = clamp(floor(new_db * 10 + 0.5) / 10, -60, 12);
+  slider_automate(slider1);
+  sliderchange(slider1);
+  update_dsp();
+);
+
+function db_to_meter_norm(db) (
+  clamp((db + 60) / 72, 0, 1); // -60 .. +12 dB
+);
+
+function draw_stereo_bar(x, y, w, h, label, pk_db, rms_db, hold_db, sc) local(lbl_w, bx, bw, n_pk, n_rms, n_h, z_x) (
+  lbl_w = 18 * sc;
+  gfx_setfont(4);
+  set_hex(0x787882, 1);
+  gfx_x = x; gfx_y = y - 2 * sc;
+  gfx_drawstr(label, 4, x + lbl_w, y + h + 2 * sc);
+
+  bx = x + lbl_w + 2 * sc;
+  bw = max(12, w - lbl_w - 2 * sc);
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(bx, y, bw, h);
+
+  // RMS body
+  n_rms = db_to_meter_norm(rms_db);
+  n_rms > 0.002 ? (
+    rms_db > 0 ? set_hex(0xD94141, 0.85) : set_hex(0xD97A4A, 0.72);
+    gfx_rect(bx, y, bw * n_rms, h);
+  );
+
+  // Peak tip / overlay
+  n_pk = db_to_meter_norm(pk_db);
+  n_pk > 0.002 ? (
+    pk_db > 0 ? set_hex(0xD94141, 0.95) : set_hex(0xE8E8EC, 0.35);
+    gfx_rect(bx, y, bw * n_pk, h);
+  );
+
+  // 0 dB reference tick
+  z_x = bx + bw * (60 / 72);
+  set_hex(0x3A3A42, 1);
+  gfx_rect(z_x, y, 1, h);
+
+  // Peak hold marker
+  hold_db > -59.5 ? (
+    n_h = db_to_meter_norm(hold_db);
+    hold_db > 0 ? set_hex(0xD94141, 1) : set_hex(0xF0F0F4, 0.9);
+    gfx_rect(bx + bw * n_h, y, max(1, 1.5 * sc), h);
+  );
+);
+
+update_dsp();
 
 @slider
-vol = exp(slider1/AMP_DB);
+update_dsp();
 
 @sample
-spl0=spl0*vol;
-spl1=spl1*vol;
+cur_vol = target_vol + smooth_coef * (cur_vol - target_vol);
+spl0 *= cur_vol;
+spl1 *= cur_vol;
+
+al = abs(spl0);
+ar = abs(spl1);
+al > ui_pk_l ? ui_pk_l = al;
+ar > ui_pk_r ? ui_pk_r = ar;
+ui_sq_l += spl0 * spl0;
+ui_sq_r += spl1 * spl1;
+ui_cnt  += 1;
+(al > 1.0 || ar > 1.0) ? ui_clip = 1;
+
+@gfx 440 162
+// Flat charcoal background (#141416, BGR)
+gfx_clear = 0x161414;
+
+sc = gfx_ext_retina > 0 ? gfx_ext_retina : 1;
+sc != last_sc ? (
+  gfx_setfont(1, "Arial", floor(13 * sc), 'b'); // Title
+  gfx_setfont(2, "Arial", floor(11 * sc), 'b'); // Small labels / buttons
+  gfx_setfont(3, "Arial", floor(20 * sc), 'b'); // Volume readout
+  gfx_setfont(4, "Arial", floor(10 * sc), 0);   // Scale ticks / meter labels
+  last_sc = sc;
+);
+
+// Frame-rate independent timing
+now = time_precise();
+dt  = clamp(now - prev_t, 0.001, 0.1);
+prev_t = now;
+
+// Snapshot & reset audio thread accumulators
+pk_l  = ui_pk_l; ui_pk_l = 0;
+pk_r  = ui_pk_r; ui_pk_r = 0;
+cnt   = ui_cnt;
+rms_l = cnt > 0 ? sqrt(ui_sq_l / cnt) : 0;
+rms_r = cnt > 0 ? sqrt(ui_sq_r / cnt) : 0;
+ui_sq_l = 0; ui_sq_r = 0; ui_cnt = 0;
+clip_now = ui_clip; ui_clip = 0;
+
+pk_l_db  = lin_to_db(pk_l);
+pk_r_db  = lin_to_db(pk_r);
+rms_l_db = lin_to_db(rms_l);
+rms_r_db = lin_to_db(rms_r);
+
+m_fall = 32 * dt;
+pk_l_db  >= disp_pk_l  ? disp_pk_l  = pk_l_db  : disp_pk_l  = max(-60, disp_pk_l  - m_fall);
+pk_r_db  >= disp_pk_r  ? disp_pk_r  = pk_r_db  : disp_pk_r  = max(-60, disp_pk_r  - m_fall);
+rms_l_db >= disp_rms_l ? disp_rms_l = rms_l_db : disp_rms_l = max(-60, disp_rms_l - m_fall * 0.8);
+rms_r_db >= disp_rms_r ? disp_rms_r = rms_r_db : disp_rms_r = max(-60, disp_rms_r - m_fall * 0.8);
+
+pk_l_db >= hold_l ? (hold_l = pk_l_db; hold_l_t = now;) : (now - hold_l_t) > 1.2 ? hold_l = max(-60, hold_l - 22 * dt);
+pk_r_db >= hold_r ? (hold_r = pk_r_db; hold_r_t = now;) : (now - hold_r_t) > 1.2 ? hold_r = max(-60, hold_r - 22 * dt);
+
+pk_cur_max = max(pk_l_db, pk_r_db);
+pk_cur_max > max_pk_db ? max_pk_db = pk_cur_max;
+clip_now ? clip_lat = 1;
+
+// Mouse edges
+mouse_down      = (mouse_cap & 1) != 0;
+mouse_just_down = mouse_down && ((last_cap & 1) == 0);
+mouse_just_up   = (!mouse_down) && ((last_cap & 1) != 0);
+shift_held      = (mouse_cap & 8) != 0;
+mouse_just_up ? drag_mode = 0;
+
+pad = 16 * sc;
+mw  = max(40, gfx_w - 2 * pad);
+vol_norm = clamp((slider1 + 60) / 72, 0, 1);
+
+slider1 <= -60 ? strcpy(#vol_s, "-inf dB") : (slider1 > 0 ? sprintf(#vol_s, "+%.1f dB", slider1) : sprintf(#vol_s, "%.1f dB", slider1));
+compact = gfx_h < 95 * sc;
+
+compact ? (
+  // === COMPACT STRIP ===
+  bh = max(12 * sc, min(18 * sc, gfx_h - 14 * sc));
+  by = (gfx_h - bh) * 0.5;
+
+  gfx_setfont(2);
+  set_hex(0xD8D8DE, 1);
+  gfx_x = pad; gfx_y = by;
+  gfx_drawstr("VOL", 4, pad + 34 * sc, by + bh);
+
+  val_w = 68 * sc;
+  val_x = gfx_w - pad - val_w;
+  gfx_setfont(2);
+  set_hex(0xF0F0F4, 1);
+  gfx_x = val_x; gfx_y = by;
+  gfx_drawstr(#vol_s, 2 | 4, val_x + val_w, by + bh);
+
+  fx = pad + 38 * sc;
+  fw = max(24, val_x - 10 * sc - fx);
+  hov_f = point_in_rect(mouse_x, mouse_y, fx, by - 4 * sc, fw, bh + 8 * sc);
+  mouse_just_down && hov_f ? (
+    (now - last_click_t) < 0.32 ? (set_vol(0); drag_mode = 0;) : (drag_mode = 1; last_click_t = now;);
+  );
+  mouse_down && drag_mode == 1 ? set_vol(-60 + clamp((mouse_x - fx) / fw, 0, 1) * 72);
+  hov_f && mouse_wheel != 0 ? (
+    set_vol(slider1 + (mouse_wheel > 0 ? 1 : -1) * (shift_held ? 0.1 : 1.0));
+    mouse_wheel = 0;
+  );
+
+  // Track + meter inside + thumb
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(fx, by, fw, bh);
+  mn = db_to_meter_norm(max(disp_pk_l, disp_pk_r));
+  mn > 0.002 ? (
+    max(disp_pk_l, disp_pk_r) > 0 ? set_hex(0xD94141, 0.45) : set_hex(0xD97A4A, 0.35);
+    gfx_rect(fx, by, fw * mn, bh);
+  );
+  z_x = fx + fw * (60 / 72);
+  set_hex(0x3E3E48, 1);
+  gfx_rect(z_x, by, 1, bh);
+  tx = fx + fw * vol_norm;
+  set_hex(0xF0F0F4, 0.95);
+  gfx_rect(tx - 1.5 * sc, by - 2 * sc, max(3, 3 * sc), bh + 4 * sc);
+) : (
+  // === MINIMAL FULL GUI ===
+  // 1. Header
+  hdr_y = 8 * sc;
+  hdr_h = 26 * sc;
+
+  gfx_setfont(1);
+  set_hex(0xE8E8EC, 1);
+  gfx_x = pad; gfx_y = hdr_y;
+  gfx_drawstr("SIMPLE VOLUME SLIDER", 4, gfx_w * 0.65, hdr_y + hdr_h);
+
+  // 0 dB reset button
+  rst_w = 42 * sc;
+  rst_x = gfx_w - pad - rst_w;
+  hov_rst = point_in_rect(mouse_x, mouse_y, rst_x, hdr_y, rst_w, hdr_h);
+  mouse_just_down && hov_rst ? set_vol(0);
+  gfx_setfont(2);
+  set_hex(hov_rst ? 0xD97A4A : 0x767680, 1);
+  gfx_x = rst_x; gfx_y = hdr_y;
+  gfx_drawstr("0 dB", 2 | 4, rst_x + rst_w, hdr_y + hdr_h);
+
+  // Clickable CLIP / Peak reset indicator
+  clip_lbl_w = 34 * sc;
+  clip_x = rst_x - 14 * sc - clip_lbl_w;
+  dot_s = max(6, 7 * sc);
+  dot_x = clip_x - 6 * sc - dot_s;
+  dot_y = hdr_y + (hdr_h - dot_s) * 0.5;
+  hov_clip = point_in_rect(mouse_x, mouse_y, dot_x - 4 * sc, hdr_y, clip_lbl_w + dot_s + 14 * sc, hdr_h);
+  mouse_just_down && hov_clip ? (clip_lat = 0; max_pk_db = -96; hold_l = -60; hold_r = -60;);
+
+  set_hex(clip_lat ? 0xD94141 : 0x2B2B30, 1);
+  gfx_rect(dot_x, dot_y, dot_s, dot_s);
+  gfx_setfont(2);
+  set_hex(clip_lat ? 0xF0F0F4 : (hov_clip ? 0xD8D8DE : 0x6A6A74), 1);
+  gfx_x = clip_x; gfx_y = hdr_y;
+  gfx_drawstr("CLIP", 4, clip_x + clip_lbl_w, hdr_y + hdr_h);
+
+  // Hairline
+  sep1_y = hdr_y + hdr_h + 2 * sc;
+  set_hex(0x26262B, 1);
+  gfx_rect(pad, sep1_y, mw, 1);
+
+  // 2. Stereo meters
+  m_lbl_y = sep1_y + 8 * sc;
+  gfx_setfont(4);
+  set_hex(0x767680, 1);
+  gfx_x = pad; gfx_y = m_lbl_y;
+  gfx_drawstr("OUTPUT", 4, pad + 60 * sc, m_lbl_y + 12 * sc);
+
+  max_pk_db <= -60 ? strcpy(#pk_s, "PK -inf dB") : (max_pk_db > 0 ? sprintf(#pk_s, "PK +%.1f dB", max_pk_db) : sprintf(#pk_s, "PK %.1f dB", max_pk_db));
+  set_hex(max_pk_db > 0 ? 0xD94141 : 0x82828E, 1);
+  gfx_x = pad + 70 * sc; gfx_y = m_lbl_y;
+  gfx_drawstr(#pk_s, 2 | 4, pad + mw, m_lbl_y + 12 * sc);
+
+  bar_h = max(6 * sc, min(9 * sc, gfx_h * 0.055));
+  m_l_y = m_lbl_y + 15 * sc;
+  m_r_y = m_l_y + bar_h + 4 * sc;
+  draw_stereo_bar(pad, m_l_y, mw, bar_h, "L", disp_pk_l, disp_rms_l, hold_l, sc);
+  draw_stereo_bar(pad, m_r_y, mw, bar_h, "R", disp_pk_r, disp_rms_r, hold_r, sc);
+
+  // Meter scale ticks (-60 .. +12 dB)
+  bx = pad + 20 * sc;
+  bw = max(12, mw - 20 * sc);
+  tick_y = m_r_y + bar_h + 2 * sc;
+  gfx_setfont(4);
+  i = 0;
+  loop(6,
+    tdb = (i == 0 ? -60 : i == 1 ? -48 : i == 2 ? -24 : i == 3 ? -12 : i == 4 ? 0 : 12);
+    tx = bx + bw * db_to_meter_norm(tdb);
+    tdb > 0 ? sprintf(#ts, "+%d", tdb) : sprintf(#ts, "%d", tdb);
+    set_hex(tdb == 0 ? 0xA6A6B2 : 0x5E5E68, 1);
+    ta = (i == 0 ? 0 : i == 5 ? 2 : 1);
+    tl = (i == 0 ? tx : tx - 18 * sc);
+    tr = (i == 5 ? tx : tx + 18 * sc);
+    gfx_x = tl; gfx_y = tick_y;
+    gfx_drawstr(#ts, ta, tr, tick_y + 12 * sc);
+    i += 1;
+  );
+
+  // Divider above fader
+  sep2_y = tick_y + 18 * sc;
+  set_hex(0x26262B, 1);
+  gfx_rect(pad, sep2_y, mw, 1);
+
+  // 3. Large horizontal Volume fader + big readout
+  f_area_y = sep2_y + 4 * sc;
+  f_area_h = max(46 * sc, gfx_h - f_area_y - 8 * sc);
+
+  // Big readout row
+  ro_h = 26 * sc;
+  ro_y = f_area_y + 4 * sc;
+  gfx_setfont(2);
+  set_hex(0x82828E, 1);
+  gfx_x = pad; gfx_y = ro_y;
+  gfx_drawstr("VOLUME", 4, pad + 80 * sc, ro_y + ro_h);
+
+  gfx_setfont(3);
+  set_hex(drag_mode > 0 ? 0xD97A4A : 0xF0F0F4, 1);
+  gfx_x = pad + 80 * sc; gfx_y = ro_y;
+  gfx_drawstr(#vol_s, 2 | 4, pad + mw, ro_y + ro_h);
+
+  // Fader track
+  flx = pad;
+  flw = mw;
+  flh = max(12 * sc, 14 * sc);
+  fly = ro_y + ro_h + 6 * sc;
+
+  hov_fdr = point_in_rect(mouse_x, mouse_y, flx, fly - 5 * sc, flw, flh + 10 * sc);
+  hov_ro  = point_in_rect(mouse_x, mouse_y, pad, ro_y, mw, ro_h);
+  hov_any = hov_fdr || hov_ro;
+
+  mouse_just_down && hov_any ? (
+    (now - last_click_t) < 0.32 ? (
+      set_vol(0);
+      drag_mode = 0;
+    ) : (
+      drag_mode = hov_fdr ? 1 : 2;
+      drag_start_y = mouse_y;
+      drag_start_v = slider1;
+      last_click_t = now;
+    );
+  );
+
+  mouse_down && drag_mode == 1 ? (
+    fn = clamp((mouse_x - flx) / flw, 0, 1);
+    set_vol(-60 + fn * 72);
+  ) : mouse_down && drag_mode == 2 ? (
+    dy = (drag_start_y - mouse_y) / (shift_held ? 500 * sc : 130 * sc);
+    set_vol(drag_start_v + dy * 72);
+  );
+
+  hov_any && mouse_wheel != 0 ? (
+    set_vol(slider1 + (mouse_wheel > 0 ? 1 : -1) * (shift_held ? 0.1 : 1.0));
+    mouse_wheel = 0;
+  );
+
+  // Recessed track
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(flx, fly, flw, flh);
+  set_hex(drag_mode > 0 ? 0x45454F : 0x2B2B31, 1);
+  gfx_rect(flx, fly, flw, 1);
+  gfx_rect(flx, fly + flh - 1, flw, 1);
+  gfx_rect(flx, fly, 1, flh);
+  gfx_rect(flx + flw - 1, fly, 1, flh);
+
+  // Bipolar fill anchored at 0 dB
+  mid_x = flx + flw * (60 / 72);
+  tx    = flx + flw * vol_norm;
+  fx_s  = min(mid_x, tx);
+  fx_w  = abs(tx - mid_x);
+  set_hex(0xD97A4A, drag_mode > 0 ? 1 : 0.85);
+  fx_w > 0.5 ? gfx_rect(fx_s, fly + 1, fx_w, flh - 2);
+
+  // 0 dB notch
+  set_hex(0x6E6E78, 1);
+  gfx_rect(mid_x, fly - 3 * sc, max(1, 1.5 * sc), flh + 6 * sc);
+
+  // Crisp fader thumb
+  set_hex(0xF0F0F4, drag_mode > 0 ? 1 : 0.94);
+  gfx_rect(tx - 2 * sc, fly - 3 * sc, max(4, 4 * sc), flh + 6 * sc);
+);
+
+last_cap = mouse_cap;
 
 // Marco TVB
-

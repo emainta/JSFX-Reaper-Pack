@@ -1,0 +1,1318 @@
+// Copyright 2006, Thomas Scott Stillwell
+// All rights reserved.
+//
+//Redistribution and use in source and binary forms, with or without modification, are permitted
+//provided that the following conditions are met:
+//
+//Redistributions of source code must retain the above copyright notice, this list of conditions
+//and the following disclaimer.
+//
+//Redistributions in binary form must reproduce the above copyright notice, this list of conditions
+//and the following disclaimer in the documentation and/or other materials provided with the distribution.
+//
+//The name of Thomas Scott Stillwell may not be used to endorse or
+//promote products derived from this software without specific prior written permission.
+//
+//THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+//IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+//FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS
+//BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+//(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+//PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+//STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+//THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+desc:Sa-Fira
+desc:Sa-Fira - Waveshaper (based on Bad Buss Mojo by Stillwell)
+//tags: processing distortion waveshaper saturation
+//author: Stillwell (mod Emainta)
+
+// Release notes v1.8.0
+// - True odd/even harmonic separation: ODD controls generate only odd harmonics,
+//   EVEN controls generate only even harmonics (DC blocked at output)
+// - Odd/Even Amount now works at any Knee setting (including 0) and in percent
+// - Oddiness/Evenness inverted so moving right = earlier saturation / more harmonics
+// - Three separate control blocks: ODD (left), EVEN (right), GENERAL (bottom), same reading order
+// - HELP button in header next to CLIP led, higher-resolution FFT (4096)
+
+slider1:0<0,60,0.01>-Oddiness (dB)
+slider2:0<0,60,0.01>-Evenness (dB)
+slider3:1<1,2,0.001>-Odd Amount
+slider4:1<1,2,0.001>-Even Amount
+slider5:0<0,6,0.01>-Odd Knee (dB)
+slider6:0<0,6,0.01>-Even Knee (dB)
+slider7:0<0,100,0.1>-Mod A (%)
+slider8:0<0,100,0.1>-Mod B (%)
+slider9:2<1,16,1>-Oversampling (x)
+slider10:0<0,1,1{Off,On}>-Limit to 0 dBFS
+slider11:0<-24,12,0.1>-Output (dB)
+slider12:0<0,1,1{Off,On}>-Help
+
+in_pin:L Input
+in_pin:R Input
+out_pin:L Output
+out_pin:R Output
+
+@init
+ext_noinit = 1;
+gfx_ext_retina = 1;
+
+cDenorm = 10^-30;
+log2db = 8.6858896380650365530225783783321; // 20 / ln(10)
+db2log = 0.11512925464970228420089957273422; // ln(10) / 20
+pi = 3.1415926535;
+halfpi = pi / 2;
+last_aa = 0;
+
+prev_in0 = 0;
+prev_in1 = 0;
+dc_x0 = 0; dc_y0 = 0;
+dc_x1 = 0; dc_y1 = 0;
+dc_out_x0 = 0; dc_out_y0 = 0;
+dc_out_x1 = 0; dc_out_y1 = 0;
+
+// Single shared mem array: 3 ring buffers + Hann window + 3 complex FFTs + 3 magnitude arrays
+FFT_N = 4096;
+HALF_N = 2048;
+FFT_MASK = FFT_N - 1;
+FFT_NORM = 4.0 / FFT_N; // single-sided + Hann gain compensation
+ring_dry  = 0;       // 0..4095
+ring_even = 4096;    // 4096..8191
+ring_odd  = 8192;    // 8192..12287
+win_off   = 12288;   // 12288..16383
+fft_dry   = 16384;   // 16384..24575
+fft_even  = 24576;   // 24576..32767
+fft_odd   = 32768;   // 32768..40959
+mag_dry   = 40960;   // 40960..43007
+mag_even  = 43008;   // 43008..45055
+mag_odd   = 45056;   // 45056..47103
+fft_pos = 0;
+
+i = 0;
+loop(FFT_N,
+  mem[win_off + i] = 0.5 - 0.5 * cos(2 * $pi * i / (FFT_N - 1));
+  mem[ring_dry + i] = 0;
+  mem[ring_even + i] = 0;
+  mem[ring_odd + i] = 0;
+  i += 1;
+);
+i = 0;
+loop(HALF_N,
+  mem[mag_dry + i] = -96;
+  mem[mag_even + i] = -96;
+  mem[mag_odd + i] = -96;
+  i += 1;
+);
+
+// UI / metering
+ui_out_peak = 0;
+ui_clip_flag = 0;
+ui_e_dry = 0;
+ui_e_odd = 0;
+ui_e_even = 0;
+disp_out = -60;
+disp_clip = 0;
+disp_e_dry = 100;
+disp_e_odd = 0;
+disp_e_even = 0;
+
+// UI interaction state
+prev_t = time_precise();
+last_cap = 0;
+last_sc = 0;
+drag_id = 0;
+drag_fx = 0;
+drag_fw = 0;
+drag_horiz = 0;
+drag_start_y = 0;
+drag_start_v = 0;
+last_click_t = 0;
+last_click_id = 0;
+tip_id = 0;
+
+// Shared color palette (DRY / ODD / EVEN)
+col_dry  = 0x8E8E98;
+col_odd  = 0xD97A4A;
+col_even = 0x9C7AD9;
+col_clip = 0xD94141;
+col_text = 0xF0F0F4;
+col_dim  = 0x82828E;
+
+function clamp(v, lo, hi) (
+  min(hi, max(lo, v));
+);
+
+function lin_to_db(x) (
+  x <= cDenorm ? -96 : max(-96, log(x) * log2db);
+);
+
+function freq_to_norm(f) (
+  log10(clamp(f, 20, 20000) / 20) / 3;
+);
+
+function norm_to_freq(n) (
+  20 * pow(10, clamp(n, 0, 1) * 3);
+);
+
+function set_hex(rgb, a) (
+  gfx_r = ((rgb >> 16) & 255) / 255;
+  gfx_g = ((rgb >> 8)  & 255) / 255;
+  gfx_b = ( rgb        & 255) / 255;
+  gfx_a = a;
+);
+
+function point_in_rect(px, py, x, y, w, h) (
+  px >= x && px <= (x + w) && py >= y && py <= (y + h);
+);
+
+// Single-sample waveshaper; also used to draw the exact transfer curve in @gfx.
+// Mod A, Mod B and the ODD stage are strictly odd: f(-x) = -f(x) -> odd harmonics only.
+// The EVEN stage is strictly even: g(-x) = g(x) -> even harmonics only (DC removed at output).
+function shape_sample(x) local(wet, z, a, u, kp, ev) (
+  mixa > 0 ? (
+    wet = drivea1 * x * (1 - abs(x * drivea2));
+    x = mixa1 * x + mixa * wet;
+  );
+  mixb > 0 ? (
+    wet = sin(x * halfpi);
+    x = mixb1 * x + mixb * wet;
+  );
+
+  // ODD stage: symmetric soft-knee compression of |x|, sign restored (pure odd harmonics)
+  a = abs(x);
+  pl > 0 && a > ptsv ? (
+    u = (a - ptsv) / max(1 - ptsv, 0.001);
+    kp = 1 + pts / 6;
+    z = ptsv + (1 - ptsv) * u / (1 + 3.0 * pl * pow(u, kp));
+    x = sign(x) * z;
+  );
+
+  // EVEN stage: quadratic/cubic even function of the shaped signal (pure even harmonics)
+  nl > 0 ? (
+    a = abs(x);
+    a > ntsv ? (
+      ev = 2.0 * nl * pow(a - ntsv, 2 + nts / 6);
+      x += ev;
+    );
+  );
+
+  limit_on ? (
+    abs(x) > 1.0 ? x = sign(x);
+  );
+  x;
+);
+
+function update_dsp() (
+  pt = slider1; // odd onset depth in dB below 0 dBFS (0 = off, 60 = -60 dBFS)
+  nt = slider2; // even onset depth in dB below 0 dBFS (0 = off, 60 = -60 dBFS)
+  pl = slider3 - 1;
+  nl = slider4 - 1;
+  mixa = slider7 / 100;
+  mixb = slider8 / 100;
+  vol = exp(slider11 * db2log);
+
+  // Mod A: symmetrical soft waveshape (fixed: was using undefined "drive")
+  drivea = 1;
+  mixa1 = 1 - mixa;
+  drivea1 = 1 / max(1 - (drivea / 2), 0.001);
+  drivea2 = drivea / 2;
+
+  // Mod B: sine fold/soften
+  mixb1 = 1 - mixb;
+
+  pts = slider5;
+  nts = slider6;
+  // Effective onset thresholds (Amount also lowers onset so it is always audible)
+  ptt = -(pt + 18 * pl);
+  ntt = -(nt + 12 * nl);
+
+  ptsv = exp(ptt * db2log);
+  ntsv = exp(ntt * db2log);
+
+  limit_on = slider10 > 0.5;
+
+  // Small-signal linear gain: dry reference for harmonic decomposition
+  lin_gain = shape_sample(0.0005) / 0.0005;
+
+  aasize = (slider9 + 0.5) | 0;
+  aasize < 1 ? aasize = 1 : aasize > 16 ? aasize = 16;
+
+  aasize != last_aa ? (
+    aasize > 1 ? (
+      Q = 0.707;
+      // cutoff scaled by oversampling factor to reduce aliasing of nonlinear stages
+      pos = 0.9 / aasize * $pi;
+
+      cpos = cos(pos);
+      spos = sin(pos);
+
+      alpha = spos / (2.0 * Q);
+
+      scf = 1.0 / (1 + alpha);
+      b1 = (1 - cpos) * scf;
+      b2 = b0 = b1 * 0.5;
+      a1 = -2 * cpos * scf;
+      a2 = (1 - alpha) * scf;
+    );
+    last_aa = aasize;
+
+    // reset filter histories on rate change
+    hist4 = hist5 = hist6 = hist7 = 0;
+    hist8 = hist9 = hist10 = hist11 = 0;
+    hist12 = hist13 = hist14 = hist15 = 0;
+    hist16 = hist17 = hist18 = hist19 = 0;
+  );
+);
+
+update_dsp();
+
+@slider
+update_dsp();
+
+@sample
+  src0 = spl0;
+  src1 = spl1;
+
+  // linear interpolation for oversampled sub-steps (real per-step processing)
+  step0 = (src0 - prev_in0) / aasize;
+  step1 = (src1 - prev_in1) / aasize;
+  ssin0 = prev_in0;
+  ssin1 = prev_in1;
+
+  os = 0;
+  loop(aasize,
+    ssin0 += step0;
+    ssin1 += step1;
+
+    // Anti-alias prefilter (runs at oversampled rate)
+    aasize > 1 ? (
+      sspl0 = ssin0 * b0 + hist4 * b1 + hist5 * b2 - hist6 * a1 - hist7 * a2;
+      hist5 = hist4; hist4 = ssin0; hist7 = hist6; hist6 = sspl0;
+
+      sspl1 = ssin1 * b0 + hist8 * b1 + hist9 * b2 - hist10 * a1 - hist11 * a2;
+      hist9 = hist8; hist8 = ssin1; hist11 = hist10; hist10 = sspl1;
+    ) : (
+      sspl0 = ssin0;
+      sspl1 = ssin1;
+    );
+
+    // Shared waveshaper (Mod A + Mod B + Odd/Even knee)
+    sspl0 = shape_sample(sspl0);
+    sspl1 = shape_sample(sspl1);
+
+    limit_on ? (
+      abs(sspl0) > 1.0 ? ui_clip_flag = 1;
+      abs(sspl1) > 1.0 ? ui_clip_flag = 1;
+    );
+
+    // Anti-alias output filter / decimation
+    aasize > 1 ? (
+      tmp0 = sspl0 * b0 + hist12 * b1 + hist13 * b2 - hist14 * a1 - hist15 * a2;
+      tmp1 = sspl1 * b0 + hist16 * b1 + hist17 * b2 - hist18 * a1 - hist19 * a2;
+
+      hist13 = hist12; hist12 = sspl0; hist15 = hist14; hist14 = tmp0;
+      hist17 = hist16; hist16 = sspl1; hist19 = hist18; hist18 = tmp1;
+
+      os += 1;
+      os == aasize ? (
+        out0 = tmp0;
+        out1 = tmp1;
+      );
+    ) : (
+      out0 = sspl0;
+      out1 = sspl1;
+    );
+  );
+
+  prev_in0 = src0;
+  prev_in1 = src1;
+
+  // Decomposition: dry linear reference + odd-harmonic residual + even-harmonic residual
+  dry0 = src0 * lin_gain;
+  dry1 = src1 * lin_gain;
+  fodd0 = 0.5 * (shape_sample(src0) - shape_sample(-src0));
+  fodd1 = 0.5 * (shape_sample(src1) - shape_sample(-src1));
+  feven0 = 0.5 * (shape_sample(src0) + shape_sample(-src0));
+  feven1 = 0.5 * (shape_sample(src1) + shape_sample(-src1));
+
+  odd_h0 = fodd0 - dry0;
+  odd_h1 = fodd1 - dry1;
+
+  // DC blocker on even component (even-order distortion can add DC offset)
+  dc_y0 = feven0 - dc_x0 + 0.9995 * dc_y0; dc_x0 = feven0;
+  dc_y1 = feven1 - dc_x1 + 0.9995 * dc_y1; dc_x1 = feven1;
+  even_h0 = dc_y0;
+  even_h1 = dc_y1;
+
+  mem[ring_dry + fft_pos] = 0.5 * (dry0 + dry1);
+  mem[ring_odd + fft_pos] = 0.5 * (odd_h0 + odd_h1);
+  mem[ring_even + fft_pos] = 0.5 * (even_h0 + even_h1);
+  fft_pos = (fft_pos + 1) & FFT_MASK;
+
+  ui_e_dry += dry0 * dry0 + dry1 * dry1;
+  ui_e_odd += odd_h0 * odd_h0 + odd_h1 * odd_h1;
+  ui_e_even += even_h0 * even_h0 + even_h1 * even_h1;
+
+  out0 *= vol;
+  out1 *= vol;
+
+  // Remove DC introduced by the even-harmonic stage (preserves all even harmonics)
+  dc_out_y0 = out0 - dc_out_x0 + 0.9995 * dc_out_y0; dc_out_x0 = out0; out0 = dc_out_y0;
+  dc_out_y1 = out1 - dc_out_x1 + 0.9995 * dc_out_y1; dc_out_x1 = out1; out1 = dc_out_y1;
+
+  out_abs = max(abs(out0), abs(out1));
+  out_abs > ui_out_peak ? ui_out_peak = out_abs;
+  (abs(out0) > 1.0 || abs(out1) > 1.0) ? ui_clip_flag = 1;
+
+  spl0 = out0;
+  spl1 = out1;
+
+@gfx 560 420
+// Flat charcoal background (#141416, BGR)
+gfx_clear = 0x161414;
+
+sc = gfx_ext_retina > 0 ? gfx_ext_retina : 1;
+sc != last_sc ? (
+  gfx_setfont(1, "Arial", floor(14 * sc), 'b'); // Title
+  gfx_setfont(2, "Arial", floor(11 * sc), 'b'); // Small labels / toggles
+  gfx_setfont(3, "Arial", floor(14 * sc), 'b'); // Values
+  gfx_setfont(4, "Arial", floor(11 * sc), 0);   // Small text
+  gfx_setfont(5, "Arial", floor(13 * sc), 'b'); // Helper title
+  gfx_setfont(6, "Arial", floor(12 * sc), 0);   // Helper body
+  last_sc = sc;
+);
+
+// Frame-rate independent timing
+now = time_precise();
+dt = clamp(now - prev_t, 0.001, 0.1);
+prev_t = now;
+
+// Snapshot & reset audio-thread accumulators
+out_now = ui_out_peak; ui_out_peak = 0;
+clip_now = ui_clip_flag; ui_clip_flag = 0;
+ed_now = ui_e_dry; ui_e_dry = 0;
+eo_now = ui_e_odd; ui_e_odd = 0;
+ee_now = ui_e_even; ui_e_even = 0;
+
+// Smooth output meter (dB)
+m_fall = 32 * dt;
+out_db = lin_to_db(out_now);
+out_db >= disp_out ? disp_out = out_db : disp_out = max(-60, disp_out - m_fall);
+
+// Smooth clip indicator
+clip_now ? disp_clip = 1 : disp_clip = max(0, disp_clip - dt * 3.0);
+
+// Smooth energy shares (dry / odd harmonics / even harmonics)
+e_sum = max(ed_now + eo_now + ee_now, cDenorm);
+es = min(1, dt * 8);
+disp_e_dry += ((100 * ed_now / e_sum) - disp_e_dry) * es;
+disp_e_odd += ((100 * eo_now / e_sum) - disp_e_odd) * es;
+disp_e_even += ((100 * ee_now / e_sum) - disp_e_even) * es;
+harm_db = lin_to_db(sqrt((disp_e_odd + disp_e_even) / max(disp_e_dry, 0.01)));
+
+function compute_mag(ring_base, fft_base, mag_base) local(i, rp, w_i, re_i, im_i, mag_i, db_i, prev_i, a, r) (
+  a = 1 - exp(-dt / 0.04);
+  r = 1 - exp(-dt / 0.16);
+  rp = fft_pos;
+  i = 0;
+  loop(FFT_N,
+    w_i = mem[win_off + i];
+    mem[fft_base + i * 2] = mem[ring_base + rp] * w_i;
+    mem[fft_base + i * 2 + 1] = 0;
+    rp = (rp + 1) & FFT_MASK;
+    i += 1;
+  );
+  fft(fft_base, FFT_N);
+  fft_permute(fft_base, FFT_N);
+
+  i = 1;
+  loop(HALF_N - 1,
+    re_i = mem[fft_base + i * 2]; im_i = mem[fft_base + i * 2 + 1];
+    mag_i = sqrt(re_i * re_i + im_i * im_i) * FFT_NORM;
+    db_i = mag_i <= cDenorm ? -96 : max(-96, log(mag_i) * log2db);
+    prev_i = mem[mag_base + i];
+    mem[mag_base + i] = prev_i + (db_i > prev_i ? a : r) * (db_i - prev_i);
+    i += 1;
+  );
+);
+
+compute_mag(ring_dry, fft_dry, mag_dry);
+compute_mag(ring_odd, fft_odd, mag_odd);
+compute_mag(ring_even, fft_even, mag_even);
+
+// Mouse edges
+mouse_down = (mouse_cap & 1) != 0;
+mouse_just_down = mouse_down && ((last_cap & 1) == 0);
+mouse_just_up = (!mouse_down) && ((last_cap & 1) != 0);
+shift_held = (mouse_cap & 8) != 0;
+mouse_just_up ? drag_id = 0;
+
+pad = 14 * sc;
+mw = max(40, gfx_w - 2 * pad);
+compact = gfx_h < 120 * sc;
+help_on = slider12 > 0.5;
+tip_id = 0;
+
+function draw_block(x, y, w, h, title, accent, sc) (
+  set_hex(0x19191D, 1);
+  gfx_rect(x, y, w, h);
+  set_hex(0x2B2B31, 1);
+  gfx_rect(x, y, w, 1);
+  gfx_rect(x, y + h - 1, w, 1);
+  gfx_rect(x, y, 1, h);
+  gfx_rect(x + w - 1, y, 1, h);
+  set_hex(accent, 1);
+  gfx_rect(x, y, w, max(2, 2 * sc));
+  gfx_setfont(2);
+  set_hex(accent, 0.95);
+  gfx_x = x + 8 * sc; gfx_y = y + 3 * sc;
+  gfx_drawstr(title, 1, x + w - 8 * sc, y + 16 * sc);
+  set_hex(0x26262B, 1);
+  gfx_rect(x + 4 * sc, y + 16 * sc, w - 8 * sc, 1);
+);
+
+function draw_param_col(x, y, w, h, label, val_str, norm, hovered, active, accent, sc) local(lx, lw, ly, lh, tx, fill_w) (
+  active ? (
+    set_hex(0x202024, 1);
+    gfx_rect(x, y, w, h);
+  ) : hovered ? (
+    set_hex(0x1F1F24, 1);
+    gfx_rect(x, y, w, h);
+  );
+
+  // Label
+  gfx_setfont(2);
+  set_hex(active ? accent : col_dim, 1);
+  gfx_x = x + 5 * sc; gfx_y = y + 4 * sc;
+  gfx_drawstr(label, 1, x + w - 5 * sc, y + 17 * sc);
+
+  // Value
+  gfx_setfont(3);
+  set_hex(col_text, 1);
+  gfx_x = x + 5 * sc; gfx_y = y + 18 * sc;
+  gfx_drawstr(val_str, 1 | 4, x + w - 5 * sc, y + h - 16 * sc);
+
+  // Fader track
+  lx = x + 7 * sc;
+  lw = max(12, w - 14 * sc);
+  lh = max(6, 7 * sc);
+  ly = y + h - 13 * sc;
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(lx, ly, lw, lh);
+  set_hex(active ? 0x45454F : 0x2B2B31, 1);
+  gfx_rect(lx, ly, lw, 1);
+  gfx_rect(lx, ly + lh - 1, lw, 1);
+  gfx_rect(lx, ly, 1, lh);
+  gfx_rect(lx + lw - 1, ly, 1, lh);
+
+  tx = lx + lw * clamp(norm, 0, 1);
+  fill_w = tx - lx;
+  set_hex(accent, active ? 1 : 0.85);
+  fill_w > 0.5 ? gfx_rect(lx + 1, ly + 1, max(0, fill_w - 1), lh - 2);
+
+  // Thumb
+  set_hex(col_text, active ? 1 : 0.92);
+  gfx_rect(tx - 1.5 * sc, ly - 2 * sc, max(3, 3 * sc), lh + 4 * sc);
+);
+
+function draw_toggle_col(x, y, w, h, label, on, hovered, accent, sc) (
+  hovered ? (
+    set_hex(0x1F1F24, 1);
+    gfx_rect(x, y, w, h);
+  );
+  gfx_setfont(2);
+  set_hex(on ? accent : col_dim, 1);
+  gfx_x = x + 5 * sc; gfx_y = y + 4 * sc;
+  gfx_drawstr(label, 1, x + w - 5 * sc, y + 17 * sc);
+
+  gfx_setfont(3);
+  set_hex(on ? col_text : 0x9A9AA4, 1);
+  gfx_x = x + 5 * sc; gfx_y = y + 18 * sc;
+  on ? gfx_drawstr("ON", 1 | 4, x + w - 5 * sc, y + h - 16 * sc) : gfx_drawstr("OFF", 1 | 4, x + w - 5 * sc, y + h - 16 * sc);
+
+  set_hex(on ? accent : 0x2B2B31, 1);
+  gfx_rect(x + 7 * sc, y + h - 9 * sc, w - 14 * sc, max(2, 3 * sc));
+);
+
+function draw_thin_meter(x, y, w, h, label, db_val, sc) local(lbl_w, bx, bw, norm) (
+  lbl_w = 32 * sc;
+  gfx_setfont(4);
+  set_hex(0x787882, 1);
+  gfx_x = x; gfx_y = y - 4 * sc;
+  gfx_drawstr(label, 4, x + lbl_w, y + h + 4 * sc);
+
+  bx = x + lbl_w + 2 * sc;
+  bw = max(10, w - lbl_w - 2 * sc);
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(bx, y, bw, h);
+
+  norm = clamp((db_val + 60) / 60, 0, 1);
+  norm > 0.002 ? (
+    db_val > 0 ? set_hex(col_clip, 0.95) : set_hex(col_dry, 0.72);
+    gfx_rect(bx, y, bw * norm, h);
+  );
+  set_hex(col_text, 0.85);
+  gfx_rect(bx + bw - 1, y - 2 * sc, max(1, 1.5 * sc), h + 4 * sc);
+);
+
+function sample_fft_db(mag_base, px, step, plot_w) local(f0, f1, bf0, bf1, b0, b1, bi, frac, m) (
+  f0 = norm_to_freq(px / plot_w);
+  f1 = norm_to_freq((px + step) / plot_w);
+  bf0 = f0 * FFT_N / srate;
+  bf1 = f1 * FFT_N / srate;
+  b0 = clamp(floor(bf0), 1, HALF_N - 2);
+  b1 = clamp(floor(bf1), b0, HALF_N - 1);
+  b1 == b0 ? (
+    frac = clamp(bf0 - b0, 0, 1);
+    m = mem[mag_base + b0] + (mem[mag_base + b0 + 1] - mem[mag_base + b0]) * frac;
+  ) : (
+    m = -96;
+    bi = b0;
+    loop(b1 - b0 + 1,
+      mem[mag_base + bi] > m ? m = mem[mag_base + bi];
+      bi += 1;
+    );
+  );
+  m;
+);
+
+function draw_spectrum_layer(mag_base, hex_col, fill_a, line_a, x, y, w, h, step) local(px, db, yy, prev_x, prev_y, bot_y, bar_h) (
+  bot_y = y + h;
+  prev_x = x;
+  prev_y = bot_y;
+  px = 0;
+  while (px < w) (
+    db = sample_fft_db(mag_base, px, step, w);
+    yy = bot_y - clamp((db + 72) / 72, 0, 1) * h;
+    bar_h = bot_y - yy;
+    bar_h > 0.5 ? (
+      set_hex(hex_col, fill_a);
+      gfx_rect(x + px, yy, min(step, w - px), bar_h);
+    );
+    px > 0 ? (
+      set_hex(hex_col, line_a);
+      gfx_line(prev_x, prev_y, x + px, yy);
+    );
+    prev_x = x + px;
+    prev_y = yy;
+    px += step;
+  );
+);
+
+function draw_harmonics_plot(x, y, w, h, sc) local(step, g, f, ax, k2) (
+  step = max(1, floor(1.5 * sc));
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(x, y, w, h);
+
+  // Horizontal dB grid: 0, -24, -48, -72
+  k2 = 0;
+  loop(4,
+    g = y + h * (k2 / 3);
+    set_hex(0x222228, 1);
+    gfx_rect(x, g, w, 1);
+    k2 += 1;
+  );
+  // Vertical log-frequency grid: 100, 1k, 10k Hz
+  k2 = 0;
+  loop(3,
+    f = (k2 == 0 ? 100 : k2 == 1 ? 1000 : 10000);
+    g = x + w * freq_to_norm(f);
+    set_hex(0x222228, 1);
+    gfx_rect(g, y, 1, h);
+    k2 += 1;
+  );
+
+  // Same three colors: dry reference (grey), odd harmonics (copper), even harmonics (violet)
+  draw_spectrum_layer(mag_dry,  col_dry,  0.15, 0.60, x, y, w, h, step);
+  draw_spectrum_layer(mag_odd,  col_odd,  0.24, 0.95, x, y, w, h, step);
+  draw_spectrum_layer(mag_even, col_even, 0.24, 0.95, x, y, w, h, step);
+
+  // Frequency axis labels (4 max): 100, 1k, 10k, 20k
+  set_hex(0x0D0D0F, 0.85);
+  gfx_rect(x + 1, y + h - 13 * sc, w - 2, 12 * sc);
+  gfx_setfont(4);
+  k2 = 0;
+  loop(4,
+    f = (k2 == 0 ? 100 : k2 == 1 ? 1000 : k2 == 2 ? 10000 : 20000);
+    ax = x + w * freq_to_norm(f);
+    f >= 1000 ? sprintf(#ax_s, "%dk", f / 1000) : sprintf(#ax_s, "%d", f);
+    set_hex(0x888892, 1);
+    k2 == 3 ? (
+      gfx_x = x + w - 32 * sc; gfx_y = y + h - 12 * sc;
+      gfx_drawstr(#ax_s, 1, x + w - 3 * sc, y + h - 1 * sc);
+    ) : (
+      gfx_x = ax - 13 * sc; gfx_y = y + h - 12 * sc;
+      gfx_drawstr(#ax_s, 1, ax + 13 * sc, y + h - 1 * sc);
+    );
+    k2 += 1;
+  );
+
+  set_hex(0x2B2B31, 1);
+  gfx_rect(x, y, w, 1);
+  gfx_rect(x, y + h - 1, w, 1);
+  gfx_rect(x, y, 1, h);
+  gfx_rect(x + w - 1, y, 1, h);
+);
+
+function draw_transfer_curve(x, y, w, h, sc) local(cx, cy, sx, sy, n, px, vx, dx0, dy0, dx1, dy1, ox0, oy0, ox, oy, ex0, ey0, ex1, ey1, tx_p, tx_n) (
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(x, y, w, h);
+
+  cx = x + w * 0.5;
+  cy = y + h * 0.5;
+  sx = (w * 0.5) / 1.2;
+  sy = (h * 0.5) / 1.2;
+
+  set_hex(0x26262B, 1);
+  gfx_rect(cx, y, 1, h);
+  gfx_rect(x, cy, w, 1);
+  set_hex(0x3B3B44, 0.8);
+  gfx_line(cx - sx, cy + sy, cx + sx, cy - sy);
+
+  // Odd/Even threshold markers
+  tx_p = cx + clamp(ptsv, -1.2, 1.2) * sx;
+  tx_n = cx + clamp(ntsv, -1.2, 1.2) * sx;
+  set_hex(0x5A5A66, 0.75);
+  gfx_rect(tx_p, y, 1, h);
+  gfx_rect(tx_n, y, 1, h);
+
+  // Stacked contribution relative to the dry reference:
+  // grey = dry (lin_gain*x), copper = odd-only transfer (symmetric),
+  // violet = final transfer (odd + even, visibly asymmetric when EVEN is active)
+  n = max(24, floor(w / (2 * sc)));
+  px = 0;
+  vx = -1.2;
+  dx0 = cx + vx * sx;
+  dy0 = cy - clamp(vx * lin_gain, -1.4, 1.4) * sy;
+  ox0 = dx0;
+  oy0 = cy - clamp(0.5 * (shape_sample(vx) - shape_sample(-vx)), -1.4, 1.4) * sy;
+  ex0 = dx0;
+  ey0 = cy - clamp(shape_sample(vx), -1.4, 1.4) * sy;
+
+  while (px <= n) (
+    vx = -1.2 + (px / n) * 2.4;
+    dx1 = cx + vx * sx;
+    dy1 = cy - clamp(vx * lin_gain, -1.4, 1.4) * sy;
+    ox = dx1;
+    oy = cy - clamp(0.5 * (shape_sample(vx) - shape_sample(-vx)), -1.4, 1.4) * sy;
+    ex1 = dx1;
+    ey1 = cy - clamp(shape_sample(vx), -1.4, 1.4) * sy;
+
+    px > 0 ? (
+      set_hex(col_dry, 0.80);
+      gfx_line(dx0, dy0, dx1, dy1);
+      set_hex(col_odd, 0.95);
+      gfx_line(ox0, oy0, ox, oy);
+      set_hex(col_even, 0.95);
+      gfx_line(ex0, ey0, ex1, ey1);
+    );
+
+    dx0 = dx1; dy0 = dy1;
+    ox0 = ox;  oy0 = oy;
+    ex0 = ex1; ey0 = ey1;
+    px += 1;
+  );
+  set_hex(0x2B2B31, 1);
+  gfx_rect(x, y, w, 1);
+  gfx_rect(x, y + h - 1, w, 1);
+  gfx_rect(x, y, 1, h);
+  gfx_rect(x + w - 1, y, 1, h);
+);
+
+// Returns the slider id and fills sr_x/sr_y/sr_w/sr_h for control slot k (0..10)
+function get_slot(k) (
+  k < 3 ? (
+    sr_id = k == 0 ? 1 : k == 1 ? 3 : 5;
+    sr_x = odd_x + k * cw3;
+    sr_y = oe_ctrl_y; sr_w = cw3; sr_h = oe_ctrl_h;
+  ) : k < 6 ? (
+    sr_id = k == 3 ? 2 : k == 4 ? 4 : 6;
+    sr_x = even_x + (k - 3) * cw3;
+    sr_y = oe_ctrl_y; sr_w = cw3; sr_h = oe_ctrl_h;
+  ) : (
+    sr_id = k + 1;
+    sr_x = pad + (k - 6) * cw5;
+    sr_y = gen_ctrl_y; sr_w = cw5; sr_h = gen_ctrl_h;
+  );
+  sr_id;
+);
+
+function slider_norm(id) (
+  id == 1 ? slider1 / 60 :
+  id == 2 ? slider2 / 60 :
+  id == 3 ? (slider3 - 1) / 1 :
+  id == 4 ? (slider4 - 1) / 1 :
+  id == 5 ? slider5 / 6 :
+  id == 6 ? slider6 / 6 :
+  id == 7 ? slider7 / 100 :
+  id == 8 ? slider8 / 100 :
+  id == 9 ? (slider9 - 1) / 15 :
+  id == 10 ? slider10 :
+  id == 11 ? (slider11 + 24) / 36 :
+  id == 12 ? slider12;
+);
+
+function slider_default(id) (
+  id == 1 ? 0 :
+  id == 2 ? 0 :
+  id == 3 ? 1 :
+  id == 4 ? 1 :
+  id == 5 ? 0 :
+  id == 6 ? 0 :
+  id == 7 ? 0 :
+  id == 8 ? 0 :
+  id == 9 ? 2 :
+  id == 10 ? 0 :
+  id == 11 ? 0 :
+  id == 12 ? 0;
+);
+
+function apply_slider_change(id, new_val) (
+  id == 1 ? (
+    slider1 = clamp(floor(new_val * 100 + 0.5) / 100, 0, 60);
+    slider_automate(slider1); sliderchange(slider1);
+  ) : id == 2 ? (
+    slider2 = clamp(floor(new_val * 100 + 0.5) / 100, 0, 60);
+    slider_automate(slider2); sliderchange(slider2);
+  ) : id == 3 ? (
+    slider3 = clamp(floor(new_val * 1000 + 0.5) / 1000, 1, 2);
+    slider_automate(slider3); sliderchange(slider3);
+  ) : id == 4 ? (
+    slider4 = clamp(floor(new_val * 1000 + 0.5) / 1000, 1, 2);
+    slider_automate(slider4); sliderchange(slider4);
+  ) : id == 5 ? (
+    slider5 = clamp(floor(new_val * 100 + 0.5) / 100, 0, 6);
+    slider_automate(slider5); sliderchange(slider5);
+  ) : id == 6 ? (
+    slider6 = clamp(floor(new_val * 100 + 0.5) / 100, 0, 6);
+    slider_automate(slider6); sliderchange(slider6);
+  ) : id == 7 ? (
+    slider7 = clamp(floor(new_val * 10 + 0.5) / 10, 0, 100);
+    slider_automate(slider7); sliderchange(slider7);
+  ) : id == 8 ? (
+    slider8 = clamp(floor(new_val * 10 + 0.5) / 10, 0, 100);
+    slider_automate(slider8); sliderchange(slider8);
+  ) : id == 9 ? (
+    slider9 = clamp(floor(new_val + 0.5), 1, 16);
+    slider_automate(slider9); sliderchange(slider9);
+  ) : id == 10 ? (
+    slider10 = new_val > 0.5 ? 1 : 0;
+    slider_automate(slider10); sliderchange(slider10);
+  ) : id == 11 ? (
+    slider11 = clamp(floor(new_val * 10 + 0.5) / 10, -24, 12);
+    slider_automate(slider11); sliderchange(slider11);
+  ) : id == 12 ? (
+    slider12 = new_val > 0.5 ? 1 : 0;
+    slider_automate(slider12); sliderchange(slider12);
+  );
+  update_dsp();
+);
+
+function set_slider_norm(id, n) (
+  n = clamp(n, 0, 1);
+  id == 1 ? apply_slider_change(1, n * 60) :
+  id == 2 ? apply_slider_change(2, n * 60) :
+  id == 3 ? apply_slider_change(3, 1 + n * 1) :
+  id == 4 ? apply_slider_change(4, 1 + n * 1) :
+  id == 5 ? apply_slider_change(5, n * 6) :
+  id == 6 ? apply_slider_change(6, n * 6) :
+  id == 7 ? apply_slider_change(7, n * 100) :
+  id == 8 ? apply_slider_change(8, n * 100) :
+  id == 9 ? apply_slider_change(9, 1 + n * 15) :
+  id == 10 ? apply_slider_change(10, n) :
+  id == 11 ? apply_slider_change(11, -24 + n * 36) :
+  id == 12 ? apply_slider_change(12, n);
+);
+
+function nudge_slider(id, dir, fine) local(step) (
+  fine ? (
+    id == 1 ? step = 0.05 :
+    id == 2 ? step = 0.05 :
+    id == 3 ? step = 0.001 :
+    id == 4 ? step = 0.001 :
+    id == 5 ? step = 0.01 :
+    id == 6 ? step = 0.01 :
+    id == 7 ? step = 0.1 :
+    id == 8 ? step = 0.1 :
+    id == 9 ? step = 1 :
+    id == 10 ? step = 1 :
+    id == 11 ? step = 0.1 :
+    id == 12 ? step = 1;
+  ) : (
+    id == 1 ? step = 1.0 :
+    id == 2 ? step = 1.0 :
+    id == 3 ? step = 0.01 :
+    id == 4 ? step = 0.01 :
+    id == 5 ? step = 0.1 :
+    id == 6 ? step = 0.1 :
+    id == 7 ? step = 1.0 :
+    id == 8 ? step = 1.0 :
+    id == 9 ? step = 1 :
+    id == 10 ? step = 1 :
+    id == 11 ? step = 1.0 :
+    id == 12 ? step = 1;
+  );
+
+  id == 1 ? apply_slider_change(1, slider1 + dir * step) :
+  id == 2 ? apply_slider_change(2, slider2 + dir * step) :
+  id == 3 ? apply_slider_change(3, slider3 + dir * step) :
+  id == 4 ? apply_slider_change(4, slider4 + dir * step) :
+  id == 5 ? apply_slider_change(5, slider5 + dir * step) :
+  id == 6 ? apply_slider_change(6, slider6 + dir * step) :
+  id == 7 ? apply_slider_change(7, slider7 + dir * step) :
+  id == 8 ? apply_slider_change(8, slider8 + dir * step) :
+  id == 9 ? apply_slider_change(9, slider9 + dir * step) :
+  id == 10 ? apply_slider_change(10, slider10 ? 0 : 1) :
+  id == 11 ? apply_slider_change(11, slider11 + dir * step) :
+  id == 12 ? apply_slider_change(12, slider12 ? 0 : 1);
+);
+
+function set_tip(id) (
+  id == 1 ? (
+    strcpy(#tip_title, "ODDINESS (dB)");
+    strcpy(#tip_l1, "Onset depth for odd-harmonic saturation.");
+    strcpy(#tip_l2, "Higher = earlier saturation; 0 = off.");
+  ) : id == 2 ? (
+    strcpy(#tip_title, "EVENNESS (dB)");
+    strcpy(#tip_l1, "Onset depth for even-harmonic generation.");
+    strcpy(#tip_l2, "Higher = earlier even harmonics; 0 = off.");
+  ) : id == 3 ? (
+    strcpy(#tip_title, "ODD AMOUNT (%)");
+    strcpy(#tip_l1, "Strength of symmetric odd saturation.");
+    strcpy(#tip_l2, "0% = bypass, 100% = max; works at any knee.");
+  ) : id == 4 ? (
+    strcpy(#tip_title, "EVEN AMOUNT (%)");
+    strcpy(#tip_l1, "Strength of pure even-harmonic generation.");
+    strcpy(#tip_l2, "0% = off, 100% = max; works at any knee.");
+  ) : id == 5 ? (
+    strcpy(#tip_title, "ODD KNEE (dB)");
+    strcpy(#tip_l1, "Softness of the odd saturation onset.");
+    strcpy(#tip_l2, "0 = firm, 6 = very soft; never disables amount.");
+  ) : id == 6 ? (
+    strcpy(#tip_title, "EVEN KNEE (dB)");
+    strcpy(#tip_l1, "Softness of the even harmonic onset.");
+    strcpy(#tip_l2, "0 = firm, 6 = very soft; never disables amount.");
+  ) : id == 7 ? (
+    strcpy(#tip_title, "MOD A (%)");
+    strcpy(#tip_l1, "Symmetric soft-clipper blend");
+    strcpy(#tip_l2, "(Bad Buss Mojo style smooth saturation).");
+  ) : id == 8 ? (
+    strcpy(#tip_title, "MOD B (%)");
+    strcpy(#tip_l1, "Sine waveshaper blend:");
+    strcpy(#tip_l2, "soft foldback and extra harmonics.");
+  ) : id == 9 ? (
+    strcpy(#tip_title, "OVERSAMPLE");
+    strcpy(#tip_l1, "Anti-aliased internal upsampling.");
+    strcpy(#tip_l2, "Higher = cleaner, more CPU.");
+  ) : id == 10 ? (
+    strcpy(#tip_title, "LIMIT");
+    strcpy(#tip_l1, "Hard-clips the shaped signal to 0 dBFS");
+    strcpy(#tip_l2, "to prevent digital overs.");
+  ) : id == 11 ? (
+    strcpy(#tip_title, "OUTPUT (dB)");
+    strcpy(#tip_l1, "Post-shaper output trim in dB.");
+    strcpy(#tip_l2, "Compensate for saturation level here.");
+  ) : id == 12 ? (
+    strcpy(#tip_title, "HELP");
+    strcpy(#tip_l1, "Toggle these tooltips. Drag or scroll to");
+    strcpy(#tip_l2, "adjust; Shift = fine; double-click = reset.");
+  ) : id == 101 ? (
+    strcpy(#tip_title, "SHAPER CURVE");
+    strcpy(#tip_l1, "Grey = dry, copper = odd-only curve (symmetric),");
+    strcpy(#tip_l2, "violet = final transfer (asymmetric with even harmonics).");
+  ) : id == 102 ? (
+    strcpy(#tip_title, "ADDED HARMONICS (FFT)");
+    strcpy(#tip_l1, "Grey = dry, copper = odd harmonics,");
+    strcpy(#tip_l2, "violet = even harmonics (20 Hz - 20 kHz).");
+  ) : id == 103 ? (
+    strcpy(#tip_title, "ENERGY BALANCE");
+    strcpy(#tip_l1, "RMS share of dry, odd and even components.");
+    strcpy(#tip_l2, "dB value = total harmonics relative to dry.");
+  ) : id == 104 ? (
+    strcpy(#tip_title, "COLOR KEY");
+    strcpy(#tip_l1, "Grey = original dry signal,");
+    strcpy(#tip_l2, "copper = odd harmonics, violet = even.");
+  ) : (
+    strcpy(#tip_title, "OUTPUT METER / CLIP");
+    strcpy(#tip_l1, "Peak output level in dB.");
+    strcpy(#tip_l2, "Red dot lights above 0 dBFS.");
+  );
+);
+
+function draw_tip(mx, my, sc) local(tw, th, tx, ty) (
+  tw = 370 * sc;
+  th = 84 * sc;
+  tx = clamp(mx + 14 * sc, pad, max(pad, gfx_w - tw - pad));
+  ty = clamp(my + 14 * sc, pad, max(pad, gfx_h - th - pad));
+
+  set_hex(0x1E1E23, 0.98);
+  gfx_rect(tx, ty, tw, th);
+  set_hex(col_odd, 1);
+  gfx_rect(tx, ty, tw, 1);
+  gfx_rect(tx, ty, 1, th);
+  gfx_rect(tx + tw - 1, ty, 1, th);
+  gfx_rect(tx, ty + th - 1, tw, 1);
+
+  gfx_setfont(5);
+  set_hex(col_odd, 1);
+  gfx_x = tx + 11 * sc; gfx_y = ty + 6 * sc;
+  gfx_drawstr(#tip_title, 1, tx + tw - 8 * sc, ty + 22 * sc);
+
+  gfx_setfont(6);
+  set_hex(0xE0E0E6, 1);
+  gfx_x = tx + 11 * sc; gfx_y = ty + 29 * sc;
+  gfx_drawstr(#tip_l1, 1, tx + tw - 8 * sc, ty + 45 * sc);
+  gfx_x = tx + 11 * sc; gfx_y = ty + 52 * sc;
+  gfx_drawstr(#tip_l2, 1, tx + tw - 8 * sc, ty + th - 4 * sc);
+);
+
+compact ? (
+  // === COMPACT STRIP ===
+  bh = max(10 * sc, min(16 * sc, gfx_h - 12 * sc));
+  by = (gfx_h - bh) * 0.5;
+
+  gfx_setfont(1);
+  set_hex(0xD8D8DE, 1);
+  gfx_x = pad; gfx_y = by;
+  gfx_drawstr("SA-FIRA", 4, pad + 62 * sc, by + bh);
+
+  // LIMIT toggle
+  limit_w = 52 * sc;
+  limit_x = gfx_w - pad - limit_w;
+  hov_limit = point_in_rect(mouse_x, mouse_y, limit_x, by - 3 * sc, limit_w, bh + 6 * sc);
+  mouse_just_down && hov_limit ? apply_slider_change(10, slider10 ? 0 : 1);
+  hov_limit ? tip_id = 10;
+  gfx_setfont(2);
+  slider10 ? set_hex(col_odd, 1) : (hov_limit ? set_hex(0xD8D8DE, 1) : set_hex(0x767680, 1));
+  gfx_x = limit_x; gfx_y = by;
+  gfx_drawstr("LIMIT", 1 | 4, limit_x + limit_w, by + bh);
+  slider10 ? gfx_rect(limit_x + 8 * sc, by + bh + 1 * sc, limit_w - 16 * sc, max(1, 1.5 * sc));
+
+  // HELP button right next to the clip LED
+  help_w = 42 * sc;
+  dot_s = max(5, 6 * sc);
+  help_x = limit_x - 8 * sc - help_w;
+  dot_x = help_x - 5 * sc - dot_s;
+  dot_y = by + (bh - dot_s) * 0.5;
+
+  hov_help = point_in_rect(mouse_x, mouse_y, help_x, by - 3 * sc, help_w, bh + 6 * sc);
+  mouse_just_down && hov_help ? apply_slider_change(12, slider12 ? 0 : 1);
+  hov_help ? tip_id = 12;
+  gfx_setfont(2);
+  slider12 ? set_hex(col_odd, 1) : (hov_help ? set_hex(0xD8D8DE, 1) : set_hex(0x767680, 1));
+  gfx_x = help_x; gfx_y = by;
+  gfx_drawstr("HELP", 1 | 4, help_x + help_w, by + bh);
+  slider12 ? gfx_rect(help_x + 6 * sc, by + bh + 1 * sc, help_w - 12 * sc, max(1, 1.5 * sc));
+
+  // Clip dot
+  set_hex(disp_clip > 0.05 ? col_clip : 0x2B2B30, disp_clip > 0.05 ? (0.35 + 0.65 * disp_clip) : 1);
+  gfx_rect(dot_x, dot_y, dot_s, dot_s);
+
+  // Output meter
+  gx = pad + 70 * sc;
+  gw = max(20, dot_x - 10 * sc - gx);
+  hov_out = point_in_rect(mouse_x, mouse_y, gx, by - 3 * sc, gw, bh + 6 * sc);
+  hov_out ? tip_id = 100;
+  set_hex(0x0D0D0F, 1);
+  gfx_rect(gx, by, gw, bh);
+  out_norm = clamp((disp_out + 60) / 60, 0, 1);
+  out_norm > 0.002 ? (
+    disp_out > 0 ? set_hex(col_clip, 0.9) : set_hex(col_odd, 0.82);
+    gfx_rect(gx, by, gw * out_norm, bh);
+  );
+  set_hex(col_text, 0.35);
+  gfx_rect(gx + gw - 1, by, 1, bh);
+  sprintf(#out_c, "%.1f dB", disp_out);
+  gfx_setfont(4);
+  set_hex(0xB8B8C2, 0.9);
+  gfx_x = gx + 4 * sc; gfx_y = by;
+  gfx_drawstr(#out_c, 4, gx + gw - 4 * sc, by + bh);
+) : (
+  // === FULL GUI ===
+  hdr_y = 8 * sc;
+  hdr_h = 26 * sc;
+
+  gfx_setfont(1);
+  set_hex(0xE8E8EC, 1);
+  gfx_x = pad; gfx_y = hdr_y;
+  gfx_drawstr("SA-FIRA", 4, gfx_w * 0.45, hdr_y + hdr_h);
+
+  gfx_setfont(4);
+  set_hex(0x7E7E88, 1);
+  gfx_x = pad + 70 * sc; gfx_y = hdr_y + 1 * sc;
+  gfx_drawstr("WAVESHAPER", 4, gfx_w * 0.45, hdr_y + hdr_h);
+
+  // HELP button in header, right next to the CLIP led
+  help_w = 48 * sc;
+  help_x = gfx_w - pad - help_w;
+  hov_help = point_in_rect(mouse_x, mouse_y, help_x, hdr_y, help_w, hdr_h);
+  mouse_just_down && hov_help ? apply_slider_change(12, slider12 ? 0 : 1);
+  hov_help ? tip_id = 12;
+  set_hex(slider12 ? 0x241D1A : (hov_help ? 0x202024 : 0x141416), 1);
+  gfx_rect(help_x, hdr_y, help_w, hdr_h);
+  set_hex(slider12 ? col_odd : 0x3B3B44, 1);
+  gfx_rect(help_x, hdr_y, help_w, 1);
+  gfx_rect(help_x, hdr_y + hdr_h - 1, help_w, 1);
+  gfx_rect(help_x, hdr_y, 1, hdr_h);
+  gfx_rect(help_x + help_w - 1, hdr_y, 1, hdr_h);
+  gfx_setfont(2);
+  slider12 ? set_hex(col_odd, 1) : (hov_help ? set_hex(0xE8E8EC, 1) : set_hex(0x9A9AA4, 1));
+  gfx_x = help_x; gfx_y = hdr_y;
+  gfx_drawstr("HELP", 2 | 4, help_x + help_w, hdr_y + hdr_h);
+
+  // Clip dot + label adjacent to HELP
+  clip_lbl_w = 32 * sc;
+  clip_x = help_x - 6 * sc - clip_lbl_w;
+  dot_s = max(6, 7 * sc);
+  dot_x = clip_x - 6 * sc - dot_s;
+  dot_y = hdr_y + (hdr_h - dot_s) * 0.5;
+  hov_clip = point_in_rect(mouse_x, mouse_y, dot_x - 4 * sc, hdr_y, clip_x + clip_lbl_w - dot_x + 4 * sc, hdr_h);
+  hov_clip ? tip_id = 100;
+  set_hex(disp_clip > 0.05 ? col_clip : 0x2B2B30, disp_clip > 0.05 ? (0.35 + 0.65 * disp_clip) : 1);
+  gfx_rect(dot_x, dot_y, dot_s, dot_s);
+  gfx_setfont(2);
+  set_hex(disp_clip > 0.15 ? col_text : 0x7A7A84, 1);
+  gfx_x = clip_x; gfx_y = hdr_y;
+  gfx_drawstr("CLIP", 4, clip_x + clip_lbl_w, hdr_y + hdr_h);
+
+  // Header output meter + dB readout
+  out_m_x = pad + 130 * sc;
+  out_m_w = dot_x - 72 * sc - out_m_x;
+  hov_out = point_in_rect(mouse_x, mouse_y, out_m_x, hdr_y - 3 * sc, out_m_w + 62 * sc, hdr_h + 6 * sc);
+  hov_out ? tip_id = 100;
+  draw_thin_meter(out_m_x, hdr_y + 8 * sc, out_m_w, max(6, 8 * sc), "OUT", disp_out, sc);
+  gfx_setfont(4);
+  disp_out > 0 ? set_hex(col_clip, 1) : set_hex(0xB8B8C2, 1);
+  sprintf(#hdr_db, "%.1f dB", disp_out);
+  gfx_x = dot_x - 66 * sc; gfx_y = hdr_y + 1 * sc;
+  gfx_drawstr(#hdr_db, 4, dot_x - 10 * sc, hdr_y + 12 * sc);
+
+  sep1_y = hdr_y + hdr_h + 3 * sc;
+  set_hex(0x26262B, 1);
+  gfx_rect(pad, sep1_y, mw, 1);
+
+  // Color legend (shared by all three visualizations)
+  legend_y = sep1_y + 5 * sc;
+  hov_leg = point_in_rect(mouse_x, mouse_y, pad, legend_y - 2 * sc, mw, 14 * sc);
+  hov_leg ? tip_id = 104;
+  gfx_setfont(4);
+  set_hex(0x7E7E88, 1);
+  gfx_x = pad; gfx_y = legend_y;
+  gfx_drawstr("HARMONIC CONTRIBUTION VS DRY", 4, pad + 185 * sc, legend_y + 13 * sc);
+
+  lx_even = pad + mw - 118 * sc;
+  lx_odd  = lx_even - 112 * sc;
+  lx_dry  = lx_odd - 90 * sc;
+  set_hex(col_dry, 1);  gfx_rect(lx_dry,  legend_y + 1 * sc, 9 * sc, 9 * sc);
+  set_hex(col_odd, 1);  gfx_rect(lx_odd,  legend_y + 1 * sc, 9 * sc, 9 * sc);
+  set_hex(col_even, 1); gfx_rect(lx_even, legend_y + 1 * sc, 9 * sc, 9 * sc);
+  gfx_setfont(4);
+  set_hex(0xB8B8C2, 1);
+  gfx_x = lx_dry + 12 * sc;  gfx_y = legend_y; gfx_drawstr("DRY", 4, lx_odd - 4 * sc, legend_y + 13 * sc);
+  gfx_x = lx_odd + 12 * sc;  gfx_y = legend_y; gfx_drawstr("ODD HARMONICS", 4, lx_even - 4 * sc, legend_y + 13 * sc);
+  gfx_x = lx_even + 12 * sc; gfx_y = legend_y; gfx_drawstr("EVEN HARMONICS", 4, pad + mw, legend_y + 13 * sc);
+
+  // === CONTROL BLOCKS GEOMETRY (ODD | EVEN on top, GENERAL at bottom) ===
+  gen_h = clamp(floor(gfx_h * 0.19), 64 * sc, 84 * sc);
+  gen_y = gfx_h - gen_h - 8 * sc;
+  b_hdr = 16 * sc;
+  oe_h = gen_h;
+  oe_y = gen_y - 8 * sc - oe_h;
+  oe_ctrl_y = oe_y + b_hdr;
+  oe_ctrl_h = oe_h - b_hdr;
+  gen_ctrl_y = gen_y + b_hdr;
+  gen_ctrl_h = gen_h - b_hdr;
+  sep2_y = oe_y - 6 * sc;
+
+  half_gap = 10 * sc;
+  half_w = (mw - half_gap) * 0.5;
+  odd_x = pad;
+  even_x = pad + half_w + half_gap;
+  cw3 = half_w / 3;
+  cw5 = mw / 5;
+
+  // === VISUALIZATIONS (curve + spectrum + energy balance) ===
+  plot_lbl_y = legend_y + 16 * sc;
+  plot_y = plot_lbl_y + 13 * sc;
+  bal_h = 32 * sc;
+  bal_y = sep2_y - bal_h - 10 * sc;
+  plot_h = bal_y - 14 * sc - plot_y;
+  show_panel = plot_h >= 50 * sc;
+
+  show_panel ? (
+    curve_w = floor(mw * 0.35);
+    gap_p = 10 * sc;
+    spec_x = pad + curve_w + gap_p;
+    spec_w = mw - curve_w - gap_p;
+
+    gfx_setfont(4);
+    set_hex(0x82828E, 1);
+    gfx_x = pad; gfx_y = plot_lbl_y;
+    gfx_drawstr("SHAPER CURVE", 4, pad + curve_w, plot_lbl_y + 12 * sc);
+    gfx_x = spec_x; gfx_y = plot_lbl_y;
+    gfx_drawstr("ADDED HARMONICS (FFT, 4096)", 4, spec_x + spec_w, plot_lbl_y + 12 * sc);
+
+    hov_curve = point_in_rect(mouse_x, mouse_y, pad, plot_lbl_y, curve_w, plot_y + plot_h - plot_lbl_y);
+    hov_spec = point_in_rect(mouse_x, mouse_y, spec_x, plot_lbl_y, spec_w, plot_y + plot_h - plot_lbl_y);
+    hov_curve ? tip_id = 101;
+    hov_spec ? tip_id = 102;
+
+    draw_transfer_curve(pad, plot_y, curve_w, plot_h, sc);
+    draw_harmonics_plot(spec_x, plot_y, spec_w, plot_h, sc);
+
+    // === ENERGY BALANCE: three color-coded share bars ===
+    hov_bal = point_in_rect(mouse_x, mouse_y, pad, bal_y - 12 * sc, mw, bal_h + 14 * sc);
+    hov_bal ? tip_id = 103;
+
+    gfx_setfont(4);
+    set_hex(0x82828E, 1);
+    gfx_x = pad; gfx_y = bal_y - 12 * sc;
+    gfx_drawstr("ENERGY SHARE", 4, pad + 110 * sc, bal_y - 1 * sc);
+
+    harm_db >= 0 ? sprintf(#harm_s, "HARMONICS +%.1f dB VS DRY", harm_db) : sprintf(#harm_s, "HARMONICS %.1f dB VS DRY", harm_db);
+    set_hex(col_odd, 0.9);
+    gfx_x = pad + 120 * sc; gfx_y = bal_y - 12 * sc;
+    gfx_drawstr(#harm_s, 4, pad + mw, bal_y - 1 * sc);
+
+    bw = (mw - 2 * 10 * sc) / 3;
+    k3 = 0;
+    loop(3,
+      bx = pad + k3 * (bw + 10 * sc);
+      k3 == 0 ? (c3 = col_dry;  v3 = disp_e_dry;  strcpy(#lbl3, "DRY"));
+      k3 == 1 ? (c3 = col_odd;  v3 = disp_e_odd;  strcpy(#lbl3, "ODD HARMONICS"));
+      k3 == 2 ? (c3 = col_even; v3 = disp_e_even; strcpy(#lbl3, "EVEN HARMONICS"));
+
+      set_hex(0x0D0D0F, 1);
+      gfx_rect(bx, bal_y, bw, bal_h);
+      set_hex(c3, 0.85);
+      gfx_rect(bx, bal_y + bal_h - 10 * sc, bw * clamp(v3 / 100, 0, 1), 10 * sc);
+      set_hex(c3, 1);
+      gfx_rect(bx, bal_y, 3 * sc, bal_h);
+
+      gfx_setfont(4);
+      set_hex(0xB8B8C2, 1);
+      gfx_x = bx + 8 * sc; gfx_y = bal_y + 2 * sc;
+      gfx_drawstr(#lbl3, 4, bx + bw - 44 * sc, bal_y + 13 * sc);
+      set_hex(col_text, 1);
+      sprintf(#pct_s, "%.0f%%", v3);
+      gfx_x = bx + bw - 42 * sc; gfx_y = bal_y + 2 * sc;
+      gfx_drawstr(#pct_s, 4, bx + bw - 4 * sc, bal_y + 13 * sc);
+      k3 += 1;
+    );
+    sep2_y = bal_y + bal_h + 8 * sc;
+    oe_y = sep2_y + 6 * sc;
+    oe_ctrl_y = oe_y + b_hdr;
+    oe_ctrl_h = oe_h - b_hdr;
+  ) : (
+    sep2_y = legend_y + 16 * sc;
+    oe_y = sep2_y + 6 * sc;
+    oe_ctrl_y = oe_y + b_hdr;
+    oe_ctrl_h = oe_h - b_hdr;
+  );
+
+  // Block frames + headers
+  draw_block(odd_x, oe_y, half_w, oe_h, "ODD", col_odd, sc);
+  draw_block(even_x, oe_y, half_w, oe_h, "EVEN", col_even, sc);
+  draw_block(pad, gen_y, mw, gen_h, "GENERAL", col_dry, sc);
+
+  // Values
+  sprintf(#v1, "%.1f dB", slider1);
+  sprintf(#v2, "%.1f dB", slider2);
+  sprintf(#v3, "%.1f%%", (slider3 - 1) * 100);
+  sprintf(#v4, "%.1f%%", (slider4 - 1) * 100);
+  slider5 > 0 ? sprintf(#v5, "+%.2f dB", slider5) : sprintf(#v5, "%.2f dB", slider5);
+  slider6 > 0 ? sprintf(#v6, "+%.2f dB", slider6) : sprintf(#v6, "%.2f dB", slider6);
+  sprintf(#v7, "%.1f%%", slider7);
+  sprintf(#v8, "%.1f%%", slider8);
+  sprintf(#v9, "%dx", slider9 | 0);
+  slider11 > 0 ? sprintf(#v11, "+%.1f dB", slider11) : sprintf(#v11, "%.1f dB", slider11);
+
+  // Hover + interaction for all 11 sliders (HELP is in header)
+  k = 0;
+  loop(11,
+    id = get_slot(k);
+    hov = point_in_rect(mouse_x, mouse_y, sr_x, sr_y, sr_w, sr_h);
+    fdr_top = sr_y + sr_h - 18 * sc;
+    hov ? tip_id = id;
+
+    mouse_just_down && hov ? (
+      id == 10 ? (
+        apply_slider_change(10, slider10 ? 0 : 1);
+        drag_id = 0;
+      ) : (now - last_click_t) < 0.32 && last_click_id == id ? (
+        apply_slider_change(id, slider_default(id));
+        drag_id = 0;
+        last_click_id = 0;
+      ) : (
+        drag_id = id;
+        drag_fx = sr_x + 7 * sc;
+        drag_fw = max(12, sr_w - 14 * sc);
+        drag_horiz = (mouse_y >= fdr_top) ? 1 : 0;
+        drag_start_y = mouse_y;
+        drag_start_v = slider_norm(id);
+        last_click_t = now;
+        last_click_id = id;
+      );
+    );
+
+    hov && mouse_wheel != 0 ? (
+      wdir = mouse_wheel > 0 ? 1 : -1;
+      mouse_wheel = 0;
+      nudge_slider(id, wdir, shift_held);
+    );
+
+    k += 1;
+  );
+
+  // Drag handling (normalized)
+  mouse_down && drag_id > 0 && drag_id != 10 && drag_id != 12 ? (
+    drag_horiz ? (
+      fn = clamp((mouse_x - drag_fx) / drag_fw, 0, 1);
+      set_slider_norm(drag_id, fn);
+    ) : (
+      dy = (drag_start_y - mouse_y) / (shift_held ? 600 * sc : 150 * sc);
+      set_slider_norm(drag_id, drag_start_v + dy);
+    );
+  );
+
+  // ODD block (left, reading order L->R)
+  draw_param_col(odd_x + 0*cw3, oe_ctrl_y, cw3, oe_ctrl_h, "ODDINESS", #v1, slider_norm(1), point_in_rect(mouse_x, mouse_y, odd_x+0*cw3, oe_ctrl_y, cw3, oe_ctrl_h), drag_id==1, col_odd, sc);
+  draw_param_col(odd_x + 1*cw3, oe_ctrl_y, cw3, oe_ctrl_h, "ODD AMT",  #v3, slider_norm(3), point_in_rect(mouse_x, mouse_y, odd_x+1*cw3, oe_ctrl_y, cw3, oe_ctrl_h), drag_id==3, col_odd, sc);
+  draw_param_col(odd_x + 2*cw3, oe_ctrl_y, cw3, oe_ctrl_h, "ODD KNEE", #v5, slider_norm(5), point_in_rect(mouse_x, mouse_y, odd_x+2*cw3, oe_ctrl_y, cw3, oe_ctrl_h), drag_id==5, col_odd, sc);
+
+  // EVEN block (right, same reading order L->R)
+  draw_param_col(even_x + 0*cw3, oe_ctrl_y, cw3, oe_ctrl_h, "EVENNESS", #v2, slider_norm(2), point_in_rect(mouse_x, mouse_y, even_x+0*cw3, oe_ctrl_y, cw3, oe_ctrl_h), drag_id==2, col_even, sc);
+  draw_param_col(even_x + 1*cw3, oe_ctrl_y, cw3, oe_ctrl_h, "EVEN AMT", #v4, slider_norm(4), point_in_rect(mouse_x, mouse_y, even_x+1*cw3, oe_ctrl_y, cw3, oe_ctrl_h), drag_id==4, col_even, sc);
+  draw_param_col(even_x + 2*cw3, oe_ctrl_y, cw3, oe_ctrl_h, "EVEN KNEE",#v6, slider_norm(6), point_in_rect(mouse_x, mouse_y, even_x+2*cw3, oe_ctrl_y, cw3, oe_ctrl_h), drag_id==6, col_even, sc);
+
+  // GENERAL block (bottom)
+  draw_param_col(pad + 0*cw5, gen_ctrl_y, cw5, gen_ctrl_h, "MOD A",      #v7,  slider_norm(7),  point_in_rect(mouse_x, mouse_y, pad+0*cw5, gen_ctrl_y, cw5, gen_ctrl_h), drag_id==7,  col_odd, sc);
+  draw_param_col(pad + 1*cw5, gen_ctrl_y, cw5, gen_ctrl_h, "MOD B",      #v8,  slider_norm(8),  point_in_rect(mouse_x, mouse_y, pad+1*cw5, gen_ctrl_y, cw5, gen_ctrl_h), drag_id==8,  col_odd, sc);
+  draw_param_col(pad + 2*cw5, gen_ctrl_y, cw5, gen_ctrl_h, "OVERSAMPLE", #v9,  slider_norm(9),  point_in_rect(mouse_x, mouse_y, pad+2*cw5, gen_ctrl_y, cw5, gen_ctrl_h), drag_id==9,  col_odd, sc);
+  draw_toggle_col(pad + 3*cw5, gen_ctrl_y, cw5, gen_ctrl_h, "LIMIT", slider10, point_in_rect(mouse_x, mouse_y, pad+3*cw5, gen_ctrl_y, cw5, gen_ctrl_h), col_odd, sc);
+  draw_param_col(pad + 4*cw5, gen_ctrl_y, cw5, gen_ctrl_h, "OUTPUT",     #v11, slider_norm(11), point_in_rect(mouse_x, mouse_y, pad+4*cw5, gen_ctrl_y, cw5, gen_ctrl_h), drag_id==11, col_odd, sc);
+
+  // Internal column separators
+  set_hex(0x26262B, 1);
+  k4 = 1;
+  loop(2,
+    gx = odd_x + k4 * cw3;
+    gfx_rect(gx, oe_ctrl_y + 5 * sc, 1, oe_ctrl_h - 10 * sc);
+    gx = even_x + k4 * cw3;
+    gfx_rect(gx, oe_ctrl_y + 5 * sc, 1, oe_ctrl_h - 10 * sc);
+    k4 += 1;
+  );
+  k4 = 1;
+  loop(4,
+    gx = pad + k4 * cw5;
+    gfx_rect(gx, gen_ctrl_y + 5 * sc, 1, gen_ctrl_h - 10 * sc);
+    k4 += 1;
+  );
+);
+
+help_on && tip_id > 0 ? (
+  set_tip(tip_id);
+  draw_tip(mouse_x, mouse_y, sc);
+);
+
+last_cap = mouse_cap;
