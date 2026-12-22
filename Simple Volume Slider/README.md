@@ -1,13 +1,12 @@
 # Simple Volume Slider
 
-This is a simple volume slider.
+**Simple Volume Slider** is a clean, lightweight utility plugin for REAPER providing precise volume gain adjustment.
 
-## Disclaimer!
-This is a JSFX and it is meant to be used in REAPER. JSFX are simple text files, which become full featured plug-ins when loaded into REAPER.
+![Simple Volume Slider](../images/simple_volume_slider.png)
 
-### How to install JS Plugins
+## Controls & Commands Reference
+- **Volume (dB)**: Adjusts the audio signal gain in decibels.
 
-[Quick tutorial by 'The Reaper Blog'](https://www.youtube.com/watch?v=9EegrN-gF5o)
-
-After downloading a JS plugin, add the files into the Effects folder of REAPER’s resource folder, then scan for new plugins.
-You can quickly find the resource folder from REAPER in the options menu, “Show REAPER’s resource path in explorer/finder…”
+---
+## Disclaimer & Installation
+This JSFX plugin is designed for use in REAPER. Place the `Simple Volume Slider` file into REAPER's `Effects` directory and rescan plugins.
